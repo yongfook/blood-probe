@@ -1,5 +1,7 @@
 # blood-probe
 
+![blood-probe: ffprobe, rewritten in Blood. Up to 18x faster, zero FFmpeg.](docs/launch.jpg)
+
 `blood-probe` is a port of `ffprobe` written entirely in [Blood](https://blood-lang.org/).
 It reads media files directly: it does not use FFmpeg or its libraries.
 On the test samples, its output is byte-for-byte the same as `ffprobe` 9.0

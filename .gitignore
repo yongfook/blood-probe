@@ -10,3 +10,9 @@
 /blood-probe
 /bench/media/
 /bench/results/
+.env
+/launch/out/
+/*.m4a
+/launch/html/node_modules/
+/launch/
+/*.otf
