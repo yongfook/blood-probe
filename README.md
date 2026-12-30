@@ -68,7 +68,23 @@ Without `-v quiet`, the "Input #0" summary goes to stderr as with ffprobe.
 - `-show_frames` is not available. Use `-show_packets`: the `K` flag marks keyframes.
 - `nb_read_frames` (`-count_frames`) is computed from packets, not by decoding.
 - The stderr summary does not show the decoder name (such as `libdav1d`), because there is no decoder.
-- For MPEG-TS, the AAC `bit_rate` uses the same 5 MB probe limit as ffprobe; very unusual files can differ.
+- For MPEG-TS, the AAC `bit_rate` follows ffprobe's probe limits (5 MB or 5 s of one stream); very unusual files can differ.
+
+## Benchmarks
+
+`bench/make_media.sh` makes 27 files (9 formats, 10 s / 2 min / 20 min, up to 644 MB) in `bench/media`.
+`python3 bench/benchmark.py` times both tools (1 warm-up, then 10 runs, median) and checks that the
+outputs are identical. Results go to `bench/results/results.csv`.
+
+On an Apple M5 (ffprobe 9.0.2), all 54 outputs are identical:
+
+| Task | Small | Medium | Large | All files |
+| --- | --- | --- | --- | --- |
+| `-show_format -show_streams` | 8.0x faster | 6.5x | 4.9x | 6.3x (1.3x to 18.8x) |
+| `-show_packets` | 7.7x | 5.2x | 3.7x | 5.3x (1.7x to 18.0x) |
+
+blood-probe memory-maps the file. With `-show_packets` on large files it touches more pages
+than ffprobe's streamed reads (up to the file size for Matroska and MPEG-TS).
 
 ## Tests
 

@@ -435,6 +435,10 @@ pub fn probe_mp3(d: [u8], full: bool, mut md: Media) {
             let raw_pad = dp & 0xFFF
             pad = if raw_pad > 529 { raw_pad - 529 } else { 0 }
             has_lame = true
+            // ffmpeg keeps the encoder version string only when the LAME tag CRC is correct.
+            if p + 36 <= d.len() && crc16_arc(d, start, start + 190) == be16(d, p + 34) {
+                set_tag(mut st.tags, "encoder", latin1_text(d, p, p + 9))
+            }
         }
         first_audio = start + h.size
     } else if tag_at(d, start + 36, "VBRI") {
@@ -711,6 +715,18 @@ priv fn vorbis_duration(d: [u8], a: u64, len: u64, mut s: OggStream) -> i64 {
     let cur = if s.modes[mode] { s.bs1 } else { s.bs0 }
     s.prev_bs = cur
     ((prev + cur) >> 2).to_i64()
+}
+
+/// CRC-16/ARC (polynomial 0x8005 reflected), as the LAME tag uses.
+priv fn crc16_arc(d: [u8], a: u64, b: u64) -> u64 {
+    let crc: u64 = 0
+    for i in a..std.num.min(b, d.len()) {
+        crc = crc ^ u8at(d, i)
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xA001 } else { crc >> 1 }
+        }
+    }
+    crc
 }
 
 priv fn xiph_lace_len(n: u64) -> u64 { n / 255 + 1 }

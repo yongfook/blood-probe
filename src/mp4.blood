@@ -924,7 +924,11 @@ pub fn mp4_media(d: [u8], m: Mp4, mut md: Media) {
         st.has_start = true
         st.duration_ts = dur - min_pts
         st.has_duration = dur > 0
-        if total > 0 && sum_dur > 0 { st.bit_rate = (total * 8 * ts / sum_dur) }
+        // ffmpeg truncates (data_size * 8 * time_scale / duration), but for fragmented files
+        // it uses av_rescale, which rounds to the nearest.
+        if total > 0 && sum_dur > 0 {
+            st.bit_rate = if m.moof != 0 { rescale(total.to_i64(), (ts * 8).to_i64(), sum_dur.to_i64()).to_u64() } else { total * 8 * ts / sum_dur }
+        }
         if st.codec_type == "video" && n > 0 && sum_dur > 0 {
             st.avg_frame_rate = reduce((ts * n).to_i64(), sum_dur.to_i64())
             if st.r_frame_rate.den == 0 || st.r_frame_rate.num == 0 {
@@ -954,7 +958,7 @@ pub fn mp4_media(d: [u8], m: Mp4, mut md: Media) {
                 pk.has_skip = true
                 pk.discard = (pd - pk.duration).to_u64()
             }
-            if st.codec_name == "aac" && k + 1 == n && pd > 0 && pd < 1024 && !pk.has_skip {
+            if st.codec_name == "aac" && m.moof == 0 && k + 1 == n && pd > 0 && pd < 1024 && !pk.has_skip {
                 pk.has_skip = true
                 pk.discard = (1024 - pd).to_u64()
             }
@@ -972,7 +976,43 @@ pub fn mp4_media(d: [u8], m: Mp4, mut md: Media) {
     md.format.duration_us = max_end - md.format.start_us
     md.format.has_duration = max_end > 0
     for tg in m.tags { set_tag(mut md.format.tags, tg.key, tg.value) }
-    md.packets.sort_by { a, b => a.pos.cmp(b.pos) }
+    mov_interleave(mut md)
+}
+
+/// Packet order as ffmpeg's mov_find_next_sample: the lowest file position among streams
+/// whose next time stamps are less than 1 s apart, else the lowest time stamp.
+priv fn mov_interleave(mut md: Media) {
+    let ns = md.streams.len()
+    if ns <= 1 { return }
+    let lists: Vec<Vec<u64>> = []
+    for _ in 0..ns { lists.push([]) }
+    for k in 0..md.packets.len() { lists[md.packets[k].stream].push(k) }
+    let us: Vec<i64> = []
+    for p in md.packets { us.push(rescale(p.dts, 1000000 * md.streams[p.stream].time_base.num, md.streams[p.stream].time_base.den)) }
+    let next: Vec<u64> = []
+    for _ in 0..ns { next.push(0) }
+    let out: Vec<Packet> = []
+    loop {
+        let best: u64 = std.u64.MAX
+        let best_dts: i64 = 0
+        let best_pos: u64 = 0
+        for s in 0..ns {
+            if next[s] >= lists[s].len() { continue }
+            let k = lists[s][next[s]]
+            let dts = us[k]
+            let pos = md.packets[k].pos
+            let diff = (best_dts - dts).abs()
+            if best == std.u64.MAX || (diff <= 1000000 && pos < best_pos) || (diff > 1000000 && dts < best_dts) {
+                best = s
+                best_dts = dts
+                best_pos = pos
+            }
+        }
+        if best == std.u64.MAX { break }
+        out.push(md.packets[lists[best][next[best]]].clone())
+        next[best] = next[best] + 1
+    }
+    md.packets = out
 }
 
 /// The most common sample duration as a frame rate.

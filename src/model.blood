@@ -252,8 +252,76 @@ pub fn fmt_us(us: i64) -> str {
     s
 }
 
-/// Formats a time stamp in `tb` units as seconds ("0.040000").
-pub fn fmt_ts(ts: i64, tb: Rat) -> str { fmt_us(ts_to_us(ts, tb)) }
+/// Formats a time stamp in `tb` units as seconds ("0.040000"), as ffprobe does:
+/// `ts * av_q2d(tb)` in double precision, then printf("%f").
+pub fn fmt_ts(ts: i64, tb: Rat) -> str {
+    if tb.den == 0 { return fmt_us(0) }
+    let v = ts.to_f64() * (tb.num.to_f64() / tb.den.to_f64())
+    fmt_f6(v)
+}
+
+/// printf("%f") of a double: the exact binary value rounded to 6 decimals, ties to even.
+pub fn fmt_f6(v: f64) -> str {
+    let bits = std.f64.to_bits(v)
+    let neg = bits >> 63 == 1
+    let ex = ((bits >> 52) & 0x7FF).to_i64()
+    let frac = bits & 0xFFFFFFFFFFFFF
+    if ex == 0 && frac == 0 { return if neg { "-0.000000" } else { "0.000000" } }
+    let m = if ex == 0 { frac } else { frac | (1u64 << 52) }
+    let e = (if ex == 0 { 1 } else { ex }) - 1075
+    let n: u64 = 0
+    if e >= 0 {
+        if e > 10 { return fmt_us(ts_to_us(v.to_i64(), Rat { num: 1, den: 1 })) }
+        n = (m << e.to_u64()) * 1000000
+    } else {
+        let sh = (-e).to_u64()
+        let w = mul_wide(m, 1000000)
+        if sh >= 128 {
+            n = 0
+        } else {
+            // q = w >> sh, and the bits shifted out decide the rounding.
+            let q = shr128(w.0, w.1, sh)
+            let back = shl128(q.0, q.1, sh)
+            let rem = sub128(w.0, w.1, back.0, back.1)
+            let half = shl128(0, 1, sh - 1)
+            let c = cmp128(rem.0, rem.1, half.0, half.1)
+            n = q.1
+            if c > 0 || (c == 0 && n & 1 == 1) { n += 1 }
+        }
+    }
+    let s = ""
+    if neg { s.push("-") }
+    s.push_u64(n / 1000000)
+    s.push(".")
+    std.text.push_u64_pad_start(mut s, n % 1000000, 6, std.text.Char(48))
+    s
+}
+
+priv fn shr128(hi: u64, lo: u64, n: u64) -> (u64, u64) {
+    if n == 0 { return (hi, lo) }
+    if n >= 128 { return (0, 0) }
+    if n >= 64 { return (0, hi >> (n - 64)) }
+    (hi >> n, (lo >> n) | (hi << (64 - n)))
+}
+
+priv fn shl128(hi: u64, lo: u64, n: u64) -> (u64, u64) {
+    if n == 0 { return (hi, lo) }
+    if n >= 128 { return (0, 0) }
+    if n >= 64 { return (lo << (n - 64), 0) }
+    ((hi << n) | (lo >> (64 - n)), lo << n)
+}
+
+priv fn sub128(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) {
+    let lo = al - bl
+    let borrow: u64 = if al < bl { 1 } else { 0 }
+    (ah - bh - borrow, lo)
+}
+
+priv fn cmp128(ah: u64, al: u64, bh: u64, bl: u64) -> i64 {
+    if ah != bh { return if ah > bh { 1 } else { -1 } }
+    if al != bl { return if al > bl { 1 } else { -1 } }
+    0
+}
 
 pub fn fmt_rat(r: Rat, sep: str) -> str { "${r.num}$sep${r.den}" }
 
@@ -396,4 +464,13 @@ test "dict_set moves a replaced key to the end" {
     assert t[0].key == "COMPATIBLE_BRANDS"
     assert t[3].key == "ENCODER" && t[3].value == "e"
     assert t.len() == 4
+}
+
+test "printf %f rounding of doubles" {
+    assert fmt_ts(5448, Rat { num: 1, den: 15360 }) == "0.354687"
+    assert fmt_ts(40, Rat { num: 1, den: 1000 }) == "0.040000"
+    assert fmt_ts(-1024, Rat { num: 1, den: 44100 }) == "-0.023220"
+    assert fmt_ts(0, Rat { num: 1, den: 90000 }) == "0.000000"
+    assert fmt_ts(131110, Rat { num: 1, den: 90000 }) == "1.456778"
+    assert fmt_f6(0.5) == "0.500000"
 }

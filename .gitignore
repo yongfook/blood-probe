@@ -8,3 +8,5 @@
 *.obj
 /blood_probe
 /blood-probe
+/bench/media/
+/bench/results/

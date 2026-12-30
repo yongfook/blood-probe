@@ -34,6 +34,9 @@ pub struct TsPid {
     frames: u64 = 0
     bit_rate: i64 = 0
     last_pes_pts: Vec<(u64, i64)> = []
+    // avformat_find_stream_info state: packets seen and their summed duration.
+    info_frames: u64 = 0
+    info_dur: i64 = 0
 }
 
 priv fn pts33(d: [u8], at: u64) -> i64 {
@@ -170,6 +173,30 @@ pub struct TsState {
     full: bool = false
     size: u64 = 0
     read_size: u64 = 0
+    // avformat_find_stream_info has stopped (5 000 000 bytes, or 5 s of one stream).
+    stopped: bool = false
+}
+
+/// One packet out of the demuxer and parsers, as avformat_find_stream_info counts it.
+priv fn ts_emit(i: u64, pk: Packet, mut s: TsState, mut md: Media) {
+    if !s.stopped {
+        if s.read_size >= 5000000 {
+            s.stopped = true
+        } else {
+            s.read_size += pk.size
+            if s.pids[i].info_frames > 1 {
+                if rescale(s.pids[i].info_dur, 1000000, 90000) >= 5000000 {
+                    s.stopped = true
+                } else {
+                    let st = md.streams[pk.stream]
+                    let dur = if st.codec_type == "video" && st.r_frame_rate.num > 0 { 90000 * st.r_frame_rate.den / st.r_frame_rate.num } else { pk.duration }
+                    s.pids[i].info_dur += dur
+                }
+            }
+            s.pids[i].info_frames += 1
+        }
+    }
+    if s.full { md.packets.push(pk) }
 }
 
 priv fn pid_index(s: TsState, pid: u64) -> u64 {
@@ -347,10 +374,7 @@ priv fn ts_pes_done(i: u64, mut s: TsState, mut md: Media) {
             }
         }
         let pk = Packet { stream: si, pts, has_pts, dts, has_dts: has_pts, size: es.len(), pos, key, sid }
-        if s.pids[i].has_held {
-            s.read_size += s.pids[i].held.size
-            if s.full { md.packets.push(s.pids[i].held) }
-        }
+        if s.pids[i].has_held { ts_emit(i, s.pids[i].held.clone(), mut s, mut md) }
         s.pids[i].held = pk
         s.pids[i].has_held = true
         return
@@ -359,8 +383,10 @@ priv fn ts_pes_done(i: u64, mut s: TsState, mut md: Media) {
         let at: u64 = 0
         let k: u64 = 0
         let cur = pts
-        // ffmpeg's find_stream_info stops parsing after 5 000 000 bytes of packets.
-        let counting = s.read_size < 5000000
+        // The AAC parser averages the bit rate only while find_stream_info reads.
+        if s.read_size >= 5000000 { s.stopped = true }
+        // When all packets are read, the parser goes on to the end of the file.
+        let counting = !s.stopped || s.full
         loop (guard: u64 = 0) {
             if at + 7 > es.len() || guard > 100000 { break }
             let len: u64 = 0
@@ -410,19 +436,18 @@ priv fn ts_pes_done(i: u64, mut s: TsState, mut md: Media) {
             }
             if len == 0 || rate == 0 { break }
             let size = std.num.min(len, es.len() - at)
-            s.read_size += size
-            if s.full {
+            if true {
                 // ffmpeg steps frame by frame with av_add_stable.
                 if k > 0 { cur = if codec == "aac" { add_stable(cur, (samples * 90000).to_i64(), rate.to_i64()) } else { cur + (samples * 90000 / rate).to_i64() } }
                 let dur = (samples * 90000 / rate).to_i64()
                 let pk = Packet { stream: si, pts: cur, has_pts, dts: cur, has_dts: has_pts, duration: dur, size, pos, has_pos: k == 0, key: true, sid }
                 if codec == "ac3" || codec == "eac3" {
                     // The AC-3 parser needs the next header before it gives a frame.
-                    if s.pids[i].has_held { md.packets.push(s.pids[i].held) }
+                    if s.pids[i].has_held { ts_emit(i, s.pids[i].held.clone(), mut s, mut md) }
                     s.pids[i].held = pk
                     s.pids[i].has_held = true
                 } else {
-                    md.packets.push(pk)
+                    ts_emit(i, pk, mut s, mut md)
                 }
             }
             at += len
@@ -431,10 +456,7 @@ priv fn ts_pes_done(i: u64, mut s: TsState, mut md: Media) {
         }
         return
     }
-    s.read_size += es.len()
-    if s.full {
-        md.packets.push(Packet { stream: si, pts, has_pts, dts, has_dts: has_pts, size: es.len(), pos, key: true, sid })
-    }
+    ts_emit(i, Packet { stream: si, pts, has_pts, dts, has_dts: has_pts, size: es.len(), pos, key: true, sid }, mut s, mut md)
 }
 
 pub fn probe_ts(d: [u8], full: bool, mut md: Media) {
@@ -443,6 +465,7 @@ pub fn probe_ts(d: [u8], full: bool, mut md: Media) {
     md.format.format_name = "mpegts"
     md.format.format_long = "MPEG-TS (MPEG-2 Transport Stream)"
     let at: u64 = 0
+    let skipped = false
     while at + s.off + 188 <= d.len() {
         let p = at + s.off
         if u8at(d, p) != 0x47 {
@@ -491,6 +514,19 @@ pub fn probe_ts(d: [u8], full: bool, mut md: Media) {
             }
         }
         at += s.psize
+        // Without packet output, only the time stamps near the end are needed after the probe:
+        // ffmpeg reads at most the last 250 KB << 6 for the duration.
+        if !s.full && s.stopped && !skipped {
+            skipped = true
+            let tail: u64 = 250000 << 6
+            if s.size > tail && at + 2 * s.psize < s.size - tail {
+                at = (s.size - tail) / s.psize * s.psize
+                for k in 0..s.pids.len() {
+                    s.pids[k].active = false
+                    s.pids[k].buf = std.bytes.Bytes.new()
+                }
+            }
+        }
     }
     // End of file: pending PES in PID order, then held access units in stream order.
     let order: Vec<u64> = []
