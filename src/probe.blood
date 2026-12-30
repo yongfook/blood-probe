@@ -1,0 +1,29 @@
+/// Format detection and the probe entry point.
+namespace blood_probe
+
+/// The probed media, or a format name of "" when the data is not a known format.
+pub fn probe_data(d: [u8], filename: str, full: bool) -> Media {
+    let md = Media {}
+    md.format.filename = filename.clone()
+    md.format.size = d.len()
+    if is_mkv(d) {
+        probe_mkv(d, full, mut md)
+    } else if is_mp4(d) {
+        probe_mp4(d, mut md)
+    } else if is_ts(d) {
+        probe_ts(d, full, mut md)
+    } else if is_wav(d) {
+        probe_wav(d, full, mut md)
+    } else if is_flac(d) {
+        probe_flac(d, full, mut md)
+    } else if is_ogg(d) {
+        probe_ogg(d, full, mut md)
+    } else if is_mpa(d) {
+        probe_mp3(d, full, mut md)
+    }
+    if md.format.format_name.is_empty() { return md }
+    if md.format.has_duration && md.format.duration_us > 0 && md.format.bit_rate == 0 {
+        md.format.bit_rate = md.format.size * 8 * 1000000 / md.format.duration_us.to_u64()
+    }
+    md
+}

@@ -1,0 +1,401 @@
+/// Section writers with the same layout as ffprobe's json, default, flat, compact and csv writers.
+namespace blood_probe
+
+pub const MODE_JSON: u64 = 0
+pub const MODE_DEFAULT: u64 = 1
+pub const MODE_FLAT: u64 = 2
+pub const MODE_COMPACT: u64 = 3
+pub const MODE_CSV: u64 = 4
+
+/// What `-show_entries` asked for. `all` is true when the option was not given.
+pub struct Filter {
+    all: bool = true
+    sections: Vec<str> = []
+    keys: Vec<Vec<str>> = []
+}
+
+/// Parses "stream=codec_name,width:format=duration:stream_tags".
+pub fn parse_filter(spec: str) -> Filter {
+    let f = Filter { all: false }
+    for part in spec.split(":") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let at = p.find("=") ?? p.len()
+        let name = if at < p.len() { p[0..at].clone() } else { p.clone() }
+        let keys: Vec<str> = []
+        if at < p.len() {
+            let rest = p[at + 1..].clone()
+            let parts = rest.split(",")
+            for k in parts {
+                let kt = k.trim()
+                if !kt.is_empty() { keys.push(kt) }
+            }
+        }
+        f.sections.push(name)
+        f.keys.push(keys)
+    }
+    f
+}
+
+priv fn filter_index(f: Filter, sec: str) -> u64 {
+    for i in 0..f.sections.len() {
+        if f.sections[i] == sec { return i }
+    }
+    std.u64.MAX
+}
+
+/// True when the filter shows the section at all.
+pub fn shows(f: Filter, sec: str) -> bool {
+    f.all || filter_index(f, sec) != std.u64.MAX
+}
+
+/// True when `key` of section `sec` (with `parent` as the main section) is shown.
+pub fn shows_key(f: Filter, sec: str, parent: str, key: str) -> bool {
+    if f.all { return true }
+    let i = filter_index(f, sec)
+    if i == std.u64.MAX {
+        if sec == parent { return false }
+        let p = filter_index(f, parent)
+        return p != std.u64.MAX && f.keys[p].is_empty()
+    }
+    if f.keys[i].is_empty() { return true }
+    for k in f.keys[i] {
+        if k == key { return true }
+    }
+    false
+}
+
+/// A whole subsection (tags, disposition, side data) is shown.
+pub fn shows_sub(f: Filter, sec: str, parent: str) -> bool {
+    if f.all { return true }
+    if filter_index(f, sec) != std.u64.MAX { return true }
+    let p = filter_index(f, parent)
+    p != std.u64.MAX && f.keys[p].is_empty()
+}
+
+pub struct Out {
+    mode: u64 = MODE_JSON
+    s: std.bytes.Bytes = std.bytes.Bytes.new()
+    counts: Vec<u64> = []
+    path: Vec<str> = []
+    prefix: str = ""
+    line_items: u64 = 0
+    side_mark: u64 = 0
+    filter: Filter = Filter {}
+    sec: str = ""
+    parent: str = ""
+    nokey: bool = false
+    wrappers: bool = true
+    print_section: bool = true
+}
+
+priv fn indent(mut o: Out, n: u64) {
+    for _ in 0..n { o.s.push_str("    ") }
+}
+
+/// Starts a new element in the current JSON container.
+priv fn json_elem(mut o: Out) {
+    let last = o.counts.len() - 1
+    if o.counts[last] > 0 { o.s.push_str(",\n") }
+    o.counts[last] = o.counts[last] + 1
+    indent(mut o, o.counts.len())
+}
+
+pub fn json_escape(v: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len() + 2)
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c == 8 { b.push_str("\\b") }
+        else if c == 12 { b.push_str("\\f") }
+        else if c < 32 { b.push_str("\\u00${hex2(c.to_u64())}") }
+        else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn compact_escape(v: str, sep: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == sep { b.push_byte('\\'); b.push_byte(c) }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn csv_escape(v: str) -> str {
+    let needs = v.contains(",") || v.contains("\"") || v.contains("\n") || v.contains("\r")
+    if !needs { return v.clone() }
+    "\"${v.replace("\"", "\"\"")}\""
+}
+
+/// Flat keys keep only letters and digits.
+priv fn flat_key(k: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(k.len())
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { b.push_byte(c) } else { b.push_byte('_') }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { b.push_byte(c - 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn out_new(mode: u64, move filter: Filter) -> Out {
+    Out { mode, filter }
+}
+
+pub fn root_open(mut o: Out) {
+    if o.mode == MODE_JSON {
+        o.s.push_str("{")
+        o.counts.push(0)
+    }
+}
+
+pub fn root_close(mut o: Out) {
+    if o.mode == MODE_JSON {
+        let n = o.counts.pop() ?? 0
+        if n == 0 { o.s.push_str("\n") }
+        o.s.push_str("\n}\n")
+    }
+}
+
+/// `"streams": [` in JSON; nothing in the other writers.
+pub fn list_open(mut o: Out, name: str) {
+    if o.mode == MODE_JSON {
+        if o.counts.len() == 1 && o.counts[0] == 0 { o.s.push_str("\n") }
+        json_elem(mut o)
+        o.s.push_str("\"$name\": [\n")
+        o.counts.push(0)
+    } else if o.mode == MODE_FLAT {
+        o.path.push(name.clone())
+    }
+}
+
+pub fn list_close(mut o: Out) {
+    if o.mode == MODE_JSON {
+        let _ = o.counts.pop() ?? 0
+        o.s.push_str("\n")
+        indent(mut o, o.counts.len())
+        o.s.push_str("]")
+    } else if o.mode == MODE_FLAT {
+        let _ = o.path.pop() ?? ""
+    }
+}
+
+/// One section: an element of a list (`index` is its position) or a single object.
+pub fn item_open(mut o: Out, name: str, in_list: bool, index: u64) {
+    o.sec = name.clone()
+    o.parent = name.clone()
+    if o.mode == MODE_JSON {
+        if o.counts.len() == 1 && o.counts[0] == 0 { o.s.push_str("\n") }
+        json_elem(mut o)
+        if in_list { o.s.push_str("{\n") } else { o.s.push_str("\"$name\": {\n") }
+        o.counts.push(0)
+    } else if o.mode == MODE_DEFAULT {
+        if o.wrappers { o.s.push_str("[${upper(name)}]\n") }
+    } else if o.mode == MODE_FLAT {
+        if in_list { o.path.push("$name.$index") } else { o.path.push(name.clone()) }
+    } else {
+        if o.print_section {
+            if o.line_items > 0 { o.s.push_str(if o.mode == MODE_CSV { "," } else { "|" }) }
+            o.s.push_str(name)
+            o.line_items = 1
+        } else {
+            o.line_items = 0
+        }
+    }
+}
+
+pub fn item_close(mut o: Out, name: str) {
+    if o.mode == MODE_JSON {
+        let _ = o.counts.pop() ?? 0
+        o.s.push_str("\n")
+        indent(mut o, o.counts.len())
+        o.s.push_str("}")
+    } else if o.mode == MODE_DEFAULT {
+        if o.wrappers { o.s.push_str("[/${upper(name)}]\n") }
+    } else if o.mode == MODE_FLAT {
+        let _ = o.path.pop() ?? ""
+    } else {
+        o.s.push_str("\n")
+        o.line_items = 0
+    }
+}
+
+/// A key/value subsection such as tags or disposition.
+pub fn sub_open(mut o: Out, name: str, default_prefix: str, compact_prefix: str) {
+    o.sec = "${o.parent}_$name"
+    if o.mode == MODE_JSON {
+        json_elem(mut o)
+        o.s.push_str("\"$name\": {\n")
+        o.counts.push(0)
+    } else if o.mode == MODE_DEFAULT {
+        o.prefix = default_prefix.clone()
+    } else if o.mode == MODE_FLAT {
+        o.path.push(name.clone())
+    } else {
+        o.prefix = compact_prefix.clone()
+    }
+}
+
+pub fn sub_close(mut o: Out) {
+    o.sec = o.parent.clone()
+    if o.mode == MODE_JSON {
+        let _ = o.counts.pop() ?? 0
+        o.s.push_str("\n")
+        indent(mut o, o.counts.len())
+        o.s.push_str("}")
+    } else if o.mode == MODE_FLAT {
+        let _ = o.path.pop() ?? ""
+    } else {
+        o.prefix = ""
+    }
+}
+
+/// The side data list of a stream; `kind` is the compact prefix ("display_matrix").
+pub fn side_open(mut o: Out, kind: str, index: u64) {
+    o.sec = "${o.parent}_side_data"
+    if o.mode == MODE_JSON {
+        json_elem(mut o)
+        o.s.push_str("\"side_data_list\": [\n")
+        o.counts.push(0)
+        json_elem(mut o)
+        o.s.push_str("{\n")
+        o.counts.push(0)
+    } else if o.mode == MODE_DEFAULT {
+        if o.wrappers { o.s.push_str("[SIDE_DATA]\n") }
+    } else if o.mode == MODE_FLAT {
+        o.path.push("side_data_list.side_data.$index")
+    } else {
+        o.prefix = "side_datum/$kind:"
+        o.side_mark = o.line_items
+    }
+}
+
+pub fn side_close(mut o: Out) {
+    o.sec = o.parent.clone()
+    if o.mode == MODE_JSON {
+        let _ = o.counts.pop() ?? 0
+        o.s.push_str("\n")
+        indent(mut o, o.counts.len())
+        o.s.push_str("}")
+        let _ = o.counts.pop() ?? 0
+        o.s.push_str("\n")
+        indent(mut o, o.counts.len())
+        o.s.push_str("]")
+    } else if o.mode == MODE_DEFAULT {
+        if o.wrappers { o.s.push_str("[/SIDE_DATA]\n") }
+    } else if o.mode == MODE_FLAT {
+        let _ = o.path.pop() ?? ""
+    } else {
+        o.prefix = ""
+        // An empty side data section still leaves its separator.
+        if o.line_items == o.side_mark && o.line_items > 0 {
+            o.s.push_str(if o.mode == MODE_CSV { "," } else { "|" })
+        }
+    }
+}
+
+priv fn put(mut o: Out, key: str, value: str, quoted: bool) {
+    if !o.sec.is_empty() && !shows_key(o.filter, o.sec, o.parent, key) { return }
+    if o.mode == MODE_JSON {
+        json_elem(mut o)
+        if quoted {
+            o.s.push_str("\"${json_escape(key)}\": \"${json_escape(value)}\"")
+        } else {
+            o.s.push_str("\"${json_escape(key)}\": $value")
+        }
+    } else if o.mode == MODE_DEFAULT {
+        if o.nokey { o.s.push_str("$value\n") } else { o.s.push_str("${o.prefix}$key=$value\n") }
+    } else if o.mode == MODE_FLAT {
+        let p = std.text.join(o.path, ".")
+        if quoted {
+            o.s.push_str("$p.${flat_key(key)}=\"${compact_escape(value, '"')}\"\n")
+        } else {
+            o.s.push_str("$p.${flat_key(key)}=$value\n")
+        }
+    } else if o.mode == MODE_COMPACT {
+        if o.line_items > 0 { o.s.push_str("|") }
+        o.line_items += 1
+        if o.nokey { o.s.push_str(compact_escape(value, '|')) } else { o.s.push_str("${o.prefix}$key=${compact_escape(value, '|')}") }
+    } else {
+        if o.line_items > 0 { o.s.push_str(",") }
+        o.line_items += 1
+        if o.nokey { o.s.push_str(csv_escape(value)) } else { o.s.push_str("${o.prefix}$key=${csv_escape(value)}") }
+    }
+}
+
+/// A string value.
+pub fn kv(mut o: Out, key: str, value: str) { put(mut o, key, value, true) }
+
+/// A number value (unquoted in JSON).
+pub fn kn(mut o: Out, key: str, value: i64) { put(mut o, key, "$value", false) }
+
+/// A number written as a string, as ffprobe does for sizes and bit rates.
+pub fn kns(mut o: Out, key: str, value: u64) { put(mut o, key, "$value", true) }
+
+/// A missing value: JSON leaves it out, the other writers print "N/A".
+pub fn kna(mut o: Out, key: str) {
+    if o.mode != MODE_JSON { put(mut o, key, "N/A", o.mode == MODE_FLAT) }
+}
+
+/// A string value that JSON leaves out when it is "unknown".
+pub fn kv_opt(mut o: Out, key: str, value: str) {
+    if o.mode == MODE_JSON && (value == "unknown" || value == "unspecified" || value.is_empty()) { return }
+    if value.is_empty() { kna(mut o, key) } else { kv(mut o, key, value) }
+}
+
+pub fn out_text(o: Out) -> str { o.s.to_str() ?? "" }
+
+test "json layout" {
+    let o = out_new(MODE_JSON, Filter {})
+    root_open(mut o)
+    list_open(mut o, "streams")
+    item_open(mut o, "stream", true, 0)
+    kn(mut o, "index", 0)
+    kv(mut o, "codec_name", "h264")
+    item_close(mut o, "stream")
+    list_close(mut o)
+    item_open(mut o, "format", false, 0)
+    kv(mut o, "filename", "a\"b")
+    item_close(mut o, "format")
+    root_close(mut o)
+    assert out_text(o) == "{\n    \"streams\": [\n        {\n            \"index\": 0,\n            \"codec_name\": \"h264\"\n        }\n    ],\n    \"format\": {\n        \"filename\": \"a\\\"b\"\n    }\n}\n"
+}
+
+test "empty json list" {
+    let o = out_new(MODE_JSON, Filter {})
+    root_open(mut o)
+    list_open(mut o, "streams")
+    list_close(mut o)
+    root_close(mut o)
+    assert out_text(o) == "{\n    \"streams\": [\n\n    ]\n}\n"
+}
+
+test "filter" {
+    let f = parse_filter("stream=codec_name,width:format")
+    assert shows(f, "stream")
+    assert shows_key(f, "stream", "stream", "width")
+    assert !shows_key(f, "stream", "stream", "height")
+    assert !shows_sub(f, "stream_tags", "stream")
+    assert shows_key(f, "format", "format", "duration")
+    assert shows_sub(f, "format_tags", "format")
+    assert !shows(f, "packet")
+}

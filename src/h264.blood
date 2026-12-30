@@ -1,0 +1,251 @@
+/// H.264 / AVC: avcC records and sequence parameter sets (ITU-T H.264 7.3.2.1).
+namespace blood_probe
+
+priv fn h264_high(p: u64) -> bool {
+    p == 100 || p == 110 || p == 122 || p == 244 || p == 44 || p == 83 || p == 86 || p == 118 || p == 128 || p == 138 || p == 139 || p == 134 || p == 135
+}
+
+pub fn h264_profile_name(p: u64, cons: u64) -> str {
+    let intra = cons & 0x10 != 0
+    match p {
+        66 => if cons & 0x40 != 0 { "Constrained Baseline" } else { "Baseline" },
+        77 => "Main",
+        88 => "Extended",
+        100 => "High",
+        110 => if intra { "High 10 Intra" } else { "High 10" },
+        122 => if intra { "High 4:2:2 Intra" } else { "High 4:2:2" },
+        244 => if intra { "High 4:4:4 Intra" } else { "High 4:4:4 Predictive" },
+        44 => "CAVLC 4:4:4",
+        118 => "Multiview High",
+        128 => "Stereo High",
+        _ => "",
+    }
+}
+
+priv fn skip_scaling_list(mut b: Bits, size: u64) {
+    let last: i64 = 8
+    let next: i64 = 8
+    for _ in 0..size {
+        if next != 0 {
+            let delta = b.se()
+            next = (last + delta + 256) % 256
+        }
+        if next != 0 { last = next }
+    }
+}
+
+/// Skips hrd_parameters() (E.1.2).
+pub fn skip_hrd(mut b: Bits) {
+    let cnt = b.ue() + 1
+    b.skip(8)
+    for _ in 0..std.num.min(cnt, 32) {
+        let _ = b.ue()
+        let _ = b.ue()
+        b.skip(1)
+    }
+    b.skip(20)
+}
+
+/// Reads one SPS NAL unit (with its 1-byte header) into the stream.
+pub fn h264_sps(nal: [u8], mut st: Stream) {
+    let b = Bits.of(unescape_rbsp(nal, 1, nal.len()))
+    let profile = b.u(8)
+    let cons = b.u(8)
+    let level = b.u(8)
+    let _ = b.ue()
+    let chroma: u64 = 1
+    let depth: u64 = 8
+    if h264_high(profile) {
+        chroma = b.ue()
+        if chroma == 3 { b.skip(1) }
+        depth = b.ue() + 8
+        let _ = b.ue()
+        b.skip(1)
+        if b.flag() {
+            let n: u64 = if chroma != 3 { 8 } else { 12 }
+            for i in 0..n {
+                if b.flag() { skip_scaling_list(mut b, if i < 6 { 16 } else { 64 }) }
+            }
+        }
+    }
+    let _ = b.ue()
+    let poc = b.ue()
+    if poc == 0 {
+        let _ = b.ue()
+    } else if poc == 1 {
+        b.skip(1)
+        let _ = b.se()
+        let _ = b.se()
+        let n = b.ue()
+        for _ in 0..std.num.min(n, 256) { let _ = b.se() }
+    }
+    let _ = b.ue()
+    b.skip(1)
+    let wmb = b.ue() + 1
+    let hmu = b.ue() + 1
+    let frame_mbs_only = b.flag()
+    if !frame_mbs_only { b.skip(1) }
+    b.skip(1)
+    let cl: u64 = 0
+    let cr: u64 = 0
+    let ct: u64 = 0
+    let cb: u64 = 0
+    if b.flag() {
+        cl = b.ue()
+        cr = b.ue()
+        ct = b.ue()
+        cb = b.ue()
+    }
+    let fm: u64 = if frame_mbs_only { 1 } else { 2 }
+    let cux: u64 = if chroma == 1 || chroma == 2 { 2 } else { 1 }
+    let cuy: u64 = (if chroma == 1 { 2u64 } else { 1u64 }) * fm
+    let w0 = wmb * 16
+    let h0 = hmu * 16 * fm
+    let cw = (cl + cr) * cux
+    let ch = (ct + cb) * cuy
+    st.width = if cw < w0 { w0 - cw } else { w0 }
+    st.height = if ch < h0 { h0 - ch } else { h0 }
+    st.coded_width = st.width
+    st.coded_height = st.height
+    st.profile = h264_profile_name(profile, cons)
+    st.level = level.to_i64()
+    st.has_level = true
+    st.bits_per_raw_sample = depth
+    st.field_order = if frame_mbs_only { "progressive" } else { "" }
+    st.mime = "avc1.${hex2(profile)}${hex2(cons)}${hex2(level)}"
+    let full = false
+    let reorder: i64 = if profile == 66 || (cons & 0x10 != 0 && profile != 77) { 0 } else { 2 }
+    let loc = "left"
+    if b.flag() {
+        // VUI (E.1.1)
+        if b.flag() {
+            let idc = b.u(8)
+            if idc == 255 {
+                let sw = b.u(16).to_i64()
+                let sh = b.u(16).to_i64()
+                if sw > 0 && sh > 0 { st.sar = reduce(sw, sh) }
+            } else {
+                st.sar = sar_table(idc)
+            }
+        }
+        if b.flag() { b.skip(1) }
+        if b.flag() {
+            b.skip(3)
+            full = b.flag()
+            st.color_range = if full { "pc" } else { "tv" }
+            if b.flag() {
+                let prim = b.u(8)
+                let trc = b.u(8)
+                let mat = b.u(8)
+                set_colour(mut st, prim, trc, mat)
+            }
+        }
+        if b.flag() {
+            loc = chroma_loc_name(b.ue())
+            let _ = b.ue()
+        }
+        if b.flag() {
+            let units = b.u(32)
+            let scale = b.u(32)
+            b.skip(1)
+            if units > 0 && scale > 0 {
+                st.r_frame_rate = reduce(scale.to_i64(), (units * 2).to_i64())
+            }
+        }
+        let nal_hrd = b.flag()
+        if nal_hrd { skip_hrd(mut b) }
+        let vcl_hrd = b.flag()
+        if vcl_hrd { skip_hrd(mut b) }
+        if nal_hrd || vcl_hrd { b.skip(1) }
+        b.skip(1)
+        if b.flag() {
+            b.skip(1)
+            let _ = b.ue()
+            let _ = b.ue()
+            let _ = b.ue()
+            let _ = b.ue()
+            reorder = b.ue().to_i64()
+            let _ = b.ue()
+        }
+    }
+    st.has_b_frames = reorder
+    st.chroma_location = if loc == "unspecified" { "" } else { loc }
+    st.pix_fmt = yuv_fmt(chroma, depth, full)
+}
+
+/// The H.264 Table E-1 sample aspect ratios.
+pub fn sar_table(idc: u64) -> Rat {
+    match idc {
+        1 => rat(1, 1),
+        2 => rat(12, 11),
+        3 => rat(10, 11),
+        4 => rat(16, 11),
+        5 => rat(40, 33),
+        6 => rat(24, 11),
+        7 => rat(20, 11),
+        8 => rat(32, 11),
+        9 => rat(80, 33),
+        10 => rat(18, 11),
+        11 => rat(15, 11),
+        12 => rat(64, 33),
+        13 => rat(160, 99),
+        14 => rat(4, 3),
+        15 => rat(3, 2),
+        16 => rat(2, 1),
+        _ => rat(0, 1),
+    }
+}
+
+/// Reads an avcC record (`d[a..b]`).
+pub fn h264_avcc(d: [u8], a: u64, b: u64, mut st: Stream) {
+    st.codec_name = "h264"
+    st.is_avc = "true"
+    st.nal_length_size = "${(u8at(d, a + 4) & 3) + 1}"
+    st.extradata_size = b - a
+    let nsps = u8at(d, a + 5) & 31
+    if nsps > 0 {
+        let len = be16(d, a + 6)
+        let s = a + 8
+        if s + len <= b {
+            h264_sps(d[s..s + len], mut st)
+        }
+    }
+}
+
+/// Finds the first SPS in an Annex B byte stream (`00 00 01` start codes) and reads it.
+pub fn h264_annexb(d: [u8], a: u64, b: u64, mut st: Stream) -> bool {
+    let e = lim(d, b)
+    loop (i: u64 = a) {
+        if i + 4 >= e { break false }
+        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
+            let t = d[i + 3] & 31
+            if t == 7 {
+                let end = loop (j: u64 = i + 4) {
+                    if j + 3 >= e { break e }
+                    if d[j] == 0 && d[j + 1] == 0 && (d[j + 2] == 1 || (d[j + 2] == 0 && d[j + 3] == 1)) { break j }
+                    continue(j + 1)
+                }
+                h264_sps(d[i + 3..end], mut st)
+                break true
+            }
+            continue(i + 3)
+        }
+        continue(i + 1)
+    }
+}
+
+test "h264 sps 640x360 high" {
+    // SPS from an x264 640x360 High@3.0 stream.
+    let sps: Vec<u8> = b"\x67\x64\x00\x1e\xac\xd9\x40\xa0\x2f\xf9\x70\x16\xa0\x40\x40\x28\x00\x00\x03\x00\x08\x00\x00\x03\x01\x90\x78\xb1\x6c\xb0"
+    let st = Stream {}
+    h264_sps(sps, mut st)
+    assert st.width == 640
+    assert st.height == 360
+    assert st.profile == "High"
+    assert st.level == 30
+    assert st.pix_fmt == "yuv420p"
+    assert st.mime == "avc1.64001e"
+    assert st.color_space == "bt709"
+    assert st.has_b_frames == 2
+    assert st.r_frame_rate.num == 25
+}

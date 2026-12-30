@@ -1,0 +1,174 @@
+/// Name tables: codec long names, colour properties and channel layouts (as libavutil names them).
+namespace blood_probe
+
+pub fn codec_long_name(name: str) -> str {
+    match name {
+        "h264" => "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+        "hevc" => "H.265 / HEVC (High Efficiency Video Coding)",
+        "av1" => "Alliance for Open Media AV1",
+        "vp9" => "Google VP9",
+        "vp8" => "On2 VP8",
+        "prores" => "Apple ProRes (iCodec Pro)",
+        "mpeg4" => "MPEG-4 part 2",
+        "mpeg2video" => "MPEG-2 video",
+        "mpeg1video" => "MPEG-1 video",
+        "mjpeg" => "Motion JPEG",
+        "png" => "PNG (Portable Network Graphics) image",
+        "theora" => "Theora",
+        "aac" => "AAC (Advanced Audio Coding)",
+        "mp3" => "MP3 (MPEG audio layer 3)",
+        "mp2" => "MP2 (MPEG audio layer 2)",
+        "mp1" => "MP1 (MPEG audio layer 1)",
+        "ac3" => "ATSC A/52A (AC-3)",
+        "eac3" => "ATSC A/52B (AC-3, E-AC-3)",
+        "opus" => "Opus (Opus Interactive Audio Codec)",
+        "flac" => "FLAC (Free Lossless Audio Codec)",
+        "vorbis" => "Vorbis",
+        "alac" => "ALAC (Apple Lossless Audio Codec)",
+        "dts" => "DCA (DTS Coherent Acoustics)",
+        "truehd" => "TrueHD",
+        "pcm_s16le" => "PCM signed 16-bit little-endian",
+        "pcm_s16be" => "PCM signed 16-bit big-endian",
+        "pcm_s24le" => "PCM signed 24-bit little-endian",
+        "pcm_s24be" => "PCM signed 24-bit big-endian",
+        "pcm_s32le" => "PCM signed 32-bit little-endian",
+        "pcm_s32be" => "PCM signed 32-bit big-endian",
+        "pcm_u8" => "PCM unsigned 8-bit",
+        "pcm_f32le" => "PCM 32-bit floating point little-endian",
+        "pcm_f32be" => "PCM 32-bit floating point big-endian",
+        "pcm_f64le" => "PCM 64-bit floating point little-endian",
+        "pcm_alaw" => "PCM A-law / G.711 A-law",
+        "pcm_mulaw" => "PCM mu-law / G.711 mu-law",
+        "mov_text" => "MOV text",
+        "subrip" => "SubRip subtitle",
+        "webvtt" => "WebVTT subtitle",
+        "ass" => "ASS (Advanced SSA) subtitle",
+        "dvd_subtitle" => "DVD subtitles",
+        "hdmv_pgs_subtitle" => "HDMV Presentation Graphic Stream subtitles",
+        "eia_608" => "EIA-608 closed captions",
+        _ => "",
+    }
+}
+
+/// AVColorPrimaries names.
+pub fn primaries_name(v: u64) -> str {
+    match v {
+        1 => "bt709",
+        4 => "bt470m",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "film",
+        9 => "bt2020",
+        10 => "smpte428",
+        11 => "smpte431",
+        12 => "smpte432",
+        22 => "jedec-p22",
+        _ => "unknown",
+    }
+}
+
+/// AVColorTransferCharacteristic names.
+pub fn transfer_name(v: u64) -> str {
+    match v {
+        1 => "bt709",
+        4 => "gamma22",
+        5 => "gamma28",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "linear",
+        9 => "log100",
+        10 => "log316",
+        11 => "iec61966-2-4",
+        12 => "bt1361e",
+        13 => "iec61966-2-1",
+        14 => "bt2020-10",
+        15 => "bt2020-12",
+        16 => "smpte2084",
+        17 => "smpte428",
+        18 => "arib-std-b67",
+        _ => "unknown",
+    }
+}
+
+/// AVColorSpace (matrix coefficients) names.
+pub fn matrix_name(v: u64) -> str {
+    match v {
+        0 => "gbr",
+        1 => "bt709",
+        4 => "fcc",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "ycgco",
+        9 => "bt2020nc",
+        10 => "bt2020c",
+        11 => "smpte2085",
+        12 => "chroma-derived-nc",
+        13 => "chroma-derived-c",
+        14 => "ictcp",
+        _ => "unknown",
+    }
+}
+
+/// AVChromaLocation names, from the H.264/HEVC chroma_sample_loc_type value.
+pub fn chroma_loc_name(v: u64) -> str {
+    match v {
+        0 => "left",
+        1 => "center",
+        2 => "topleft",
+        3 => "top",
+        4 => "bottomleft",
+        5 => "bottom",
+        _ => "unspecified",
+    }
+}
+
+/// Sets the colour fields from ISO/IEC 23091-2 code points (unspecified values are kept).
+pub fn set_colour(mut st: Stream, prim: u64, trc: u64, mat: u64) {
+    if primaries_name(prim) != "unknown" { st.color_primaries = primaries_name(prim) }
+    if transfer_name(trc) != "unknown" { st.color_transfer = transfer_name(trc) }
+    if matrix_name(mat) != "unknown" && mat != 2 { st.color_space = matrix_name(mat) }
+}
+
+/// The default channel layout name for a channel count (av_channel_layout_default).
+pub fn layout_name(ch: u64) -> str {
+    match ch {
+        1 => "mono",
+        2 => "stereo",
+        3 => "2.1",
+        4 => "4.0",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1",
+        8 => "7.1",
+        10 => "5.1.4",
+        12 => "7.1.4",
+        16 => "hexadecagonal",
+        _ => "",
+    }
+}
+
+/// The YUV pixel format for a chroma format (0 gray, 1 4:2:0, 2 4:2:2, 3 4:4:4) and bit depth.
+pub fn yuv_fmt(chroma: u64, depth: u64, full: bool) -> str {
+    let base = match chroma {
+        0 => "gray",
+        1 => "yuv420p",
+        2 => "yuv422p",
+        _ => "yuv444p",
+    }
+    if depth <= 8 {
+        if full && chroma != 0 { "yuvj${base[3..]}" } else { base }
+    } else {
+        "$base${depth}le"
+    }
+}
+
+test "names" {
+    assert yuv_fmt(1, 8, false) == "yuv420p"
+    assert yuv_fmt(1, 8, true) == "yuvj420p"
+    assert yuv_fmt(1, 10, false) == "yuv420p10le"
+    assert yuv_fmt(0, 10, false) == "gray10le"
+    assert primaries_name(9) == "bt2020"
+    assert codec_long_name("h264") == "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"
+}

@@ -1,0 +1,1010 @@
+/// Audio containers: WAV/RIFF, MP3 (with ID3 and Xing/LAME), raw FLAC and Ogg.
+namespace blood_probe
+
+// ---------- metadata helpers ----------
+
+/// ffmpeg's Vorbis comment key conversions.
+priv fn vorbis_key(k: str) -> str {
+    let up = ascii_upper(k)
+    match up {
+        "ALBUMARTIST" => "album_artist",
+        "TRACKNUMBER" => "track",
+        "DISCNUMBER" => "disc",
+        "DESCRIPTION" => "comment",
+        _ => k.clone(),
+    }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { b.push_byte(c - 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+/// Reads a Vorbis comment block (vendor, then key=value list) at `p`.
+pub fn vorbis_comments(d: [u8], p: u64, end: u64, mut tags: Vec<Tag>) {
+    let vlen = le32(d, p)
+    let q = p + 4 + vlen
+    let n = le32(d, q)
+    q += 4
+    for _ in 0..std.num.min(n, 4096) {
+        if q + 4 > end { break }
+        let len = le32(d, q)
+        q += 4
+        if q + len > end { break }
+        let entry = text_of(d, q, q + len)
+        q += len
+        let eq = entry.find("=") ?? entry.len()
+        if eq == 0 || eq >= entry.len() { continue }
+        let k = entry[0..eq].clone()
+        let v = entry[eq + 1..].clone()
+        set_tag(mut tags, vorbis_key(k), v)
+    }
+}
+
+// ---------- WAV ----------
+
+pub fn is_wav(d: [u8]) -> bool {
+    (tag_at(d, 0, "RIFF") || tag_at(d, 0, "RF64")) && tag_at(d, 8, "WAVE")
+}
+
+priv fn wav_codec(fmt: u64, bits: u64) -> str {
+    if fmt == 1 {
+        return if bits <= 8 { "pcm_u8" } else if bits <= 16 { "pcm_s16le" } else if bits <= 24 { "pcm_s24le" } else { "pcm_s32le" }
+    }
+    match fmt {
+        3 => if bits == 64 { "pcm_f64le" } else { "pcm_f32le" },
+        6 => "pcm_alaw",
+        7 => "pcm_mulaw",
+        0x55 => "mp3",
+        0x50 => "mp2",
+        0xFF | 0x1610 => "aac",
+        0x2000 => "ac3",
+        0x2001 => "dts",
+        0xF1AC => "flac",
+        _ => "",
+    }
+}
+
+/// The name of a WAVE_FORMAT_EXTENSIBLE channel mask (common layouts).
+priv fn mask_layout(mask: u64) -> str {
+    match mask {
+        0x4 => "mono",
+        0x3 => "stereo",
+        0xB => "2.1",
+        0x7 => "3.0",
+        0x107 => "4.0",
+        0x33 => "quad",
+        0x603 => "quad(side)",
+        0x37 => "5.0",
+        0x607 => "5.0(side)",
+        0x3F => "5.1",
+        0x60F => "5.1(side)",
+        0x63F => "7.1",
+        _ => "",
+    }
+}
+
+pub fn probe_wav(d: [u8], full: bool, mut md: Media) {
+    md.format.format_name = "wav"
+    md.format.format_long = "WAV / WAVE (Waveform Audio)"
+    md.format.probe_score = 99
+    let st = Stream { index: 0, codec_type: "audio" }
+    let data_a: u64 = 0
+    let data_b: u64 = 0
+    let block: u64 = 0
+    let ds64_size: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= d.len() {
+        let size = le32(d, pos + 4)
+        let s = pos + 8
+        let e0 = if size == 0xFFFFFFFF && ds64_size > 0 { s + ds64_size } else { s + size }
+        let e = std.num.min(e0, d.len())
+        if tag_at(d, pos, "ds64") { ds64_size = le64(d, s + 8) }
+        if tag_at(d, pos, "fmt ") {
+            let fmt = le16(d, s)
+            st.channels = le16(d, s + 2)
+            st.sample_rate = le32(d, s + 4)
+            block = le16(d, s + 12)
+            let bits = le16(d, s + 14)
+            st.codec_tag = fmt
+            if fmt == 0xFFFE && size >= 40 {
+                let mask = le32(d, s + 20)
+                let sub = le16(d, s + 24)
+                st.channel_layout = mask_layout(mask)
+                st.codec_name = wav_codec(sub, bits)
+                st.codec_tag = sub
+                let vb = le16(d, s + 18)
+                if vb > 0 && vb < bits && sub == 1 { st.bits_per_raw_sample = vb }
+            } else {
+                st.codec_name = wav_codec(fmt, bits)
+            }
+            st.bits_per_sample = bits
+            if st.codec_name.starts_with("pcm_") {
+                st.sample_fmt = if bits <= 8 { "u8" } else if bits <= 16 { "s16" } else if st.codec_name.starts_with("pcm_f") { if bits == 64 { "dbl" } else { "flt" } } else { "s32" }
+                if st.codec_name == "pcm_alaw" || st.codec_name == "pcm_mulaw" { st.sample_fmt = "s16" }
+                if bits == 24 { st.bits_per_raw_sample = 24 }
+                st.bit_rate = st.sample_rate * st.channels * bits
+            } else {
+                st.bit_rate = le32(d, s + 8) * 8
+                st.sample_fmt = "fltp"
+            }
+            if st.channel_layout.is_empty() { st.channel_layout = "unknown" }
+        } else if tag_at(d, pos, "data") {
+            data_a = s
+            data_b = e
+            if !full { break }
+        } else if tag_at(d, pos, "LIST") && tag_at(d, s, "INFO") {
+            let p = s + 4
+            while p + 8 <= e {
+                let n = le32(d, p + 4)
+                let key = match fourcc_raw4(d, p) {
+                    "INAM" => "title",
+                    "IART" => "artist",
+                    "IPRD" => "album",
+                    "ICMT" => "comment",
+                    "ICOP" => "copyright",
+                    "ICRD" => "date",
+                    "IGNR" => "genre",
+                    "ISFT" => "encoder",
+                    "ITRK" => "track",
+                    "IENG" => "engineer",
+                    "ITCH" => "encoded_by",
+                    "ILNG" => "language",
+                    _ => "",
+                }
+                if !key.is_empty() { set_tag(mut md.format.tags, key, text_of(d, p + 8, p + 8 + n)) }
+                p += 8 + n + (n & 1)
+            }
+        }
+        pos = e + (size & 1)
+        if size == 0xFFFFFFFF && ds64_size == 0 { break }
+    }
+    st.codec_long = codec_long_name(st.codec_name)
+    st.time_base = rat(1, std.num.max(st.sample_rate, 1).to_i64())
+    if data_b > data_a && block > 0 && st.sample_rate > 0 {
+        let samples = (data_b - data_a) / block
+        if st.codec_name.starts_with("pcm_") {
+            st.duration_ts = samples.to_i64()
+            st.has_duration = true
+            md.format.duration_us = rescale(samples.to_i64(), 1000000, st.sample_rate.to_i64())
+            md.format.has_duration = true
+        } else if st.bit_rate > 0 {
+            md.format.duration_us = ((data_b - data_a) * 8 * 1000000 / st.bit_rate).to_i64()
+            md.format.has_duration = true
+        }
+        if full && st.codec_name.starts_with("pcm_") {
+            let per = pcm_packet_samples(st.sample_rate)
+            let at = data_a
+            let ts: i64 = 0
+            while at < data_b {
+                let bytes = std.num.min(per * block, data_b - at)
+                let n = (bytes / block).to_i64()
+                md.packets.push(Packet { stream: 0, pts: ts, dts: ts, duration: n, size: bytes, pos: at, key: true })
+                ts += n
+                at += bytes
+            }
+        }
+    }
+    md.streams.push(st)
+}
+
+/// Samples per PCM packet: sample_rate / 10, rounded down to a power of two.
+priv fn pcm_packet_samples(rate: u64) -> u64 {
+    let n = std.num.max(rate / 10, 1)
+    loop (p: u64 = 1) {
+        if p * 2 > n { break p }
+        continue(p * 2)
+    }
+}
+
+priv fn fourcc_raw4(d: [u8], at: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..4 { b.push_byte(u8at(d, at + i).to_u8()) }
+    b.to_str() ?? ""
+}
+
+// ---------- ID3 ----------
+
+priv fn syncsafe(d: [u8], at: u64) -> u64 {
+    ((u8at(d, at) & 0x7F) << 21) | ((u8at(d, at + 1) & 0x7F) << 14) | ((u8at(d, at + 2) & 0x7F) << 7) | (u8at(d, at + 3) & 0x7F)
+}
+
+/// The size of an ID3v2 tag at the start of the data (0 when none).
+pub fn id3v2_size(d: [u8]) -> u64 {
+    if !starts_at(d, 0, "ID3") { return 0 }
+    let footer: u64 = if u8at(d, 5) & 0x10 != 0 { 10 } else { 0 }
+    10 + syncsafe(d, 6) + footer
+}
+
+priv fn id3_key(id: str) -> str {
+    match id {
+        "TIT2" | "TT2" => "title",
+        "TPE1" | "TP1" => "artist",
+        "TPE2" | "TP2" => "album_artist",
+        "TPE3" | "TP3" => "performer",
+        "TALB" | "TAL" => "album",
+        "TCOM" | "TCM" => "composer",
+        "TCON" | "TCO" => "genre",
+        "TCOP" | "TCR" => "copyright",
+        "TENC" | "TEN" => "encoded_by",
+        "TLAN" | "TLA" => "language",
+        "TPOS" | "TPA" => "disc",
+        "TPUB" | "TPB" => "publisher",
+        "TRCK" | "TRK" => "track",
+        "TSSE" | "TSS" => "encoder",
+        "TDRC" | "TYER" | "TYE" => "date",
+        "TDRL" => "date",
+        "TDEN" => "creation_time",
+        "TCMP" | "TCP" => "compilation",
+        "TSOA" => "album-sort",
+        "TSOP" => "artist-sort",
+        "TSOT" => "title-sort",
+        "TIT1" | "TT1" => "grouping",
+        "TIT3" | "TT3" => "subtitle",
+        "TBPM" | "TBP" => "TBPM",
+        _ => "",
+    }
+}
+
+/// Decodes an ID3 text value with its encoding byte at `a`.
+priv fn id3_text(d: [u8], a: u64, b: u64) -> str {
+    let enc = u8at(d, a)
+    let s = a + 1
+    if enc == 0 { return latin1_text(d, s, b) }
+    if enc == 3 { return text_of(d, s, b) }
+    if enc == 2 { return utf16_text(d, s, b, true) }
+    // UTF-16 with BOM.
+    if u8at(d, s) == 0xFE && u8at(d, s + 1) == 0xFF { return utf16_text(d, s + 2, b, true) }
+    if u8at(d, s) == 0xFF && u8at(d, s + 1) == 0xFE { return utf16_text(d, s + 2, b, false) }
+    utf16_text(d, s, b, false)
+}
+
+/// The end of the first string in an ID3 frame body, skipping its terminator.
+priv fn id3_skip_string(d: [u8], a: u64, b: u64, enc: u64) -> u64 {
+    if enc == 1 || enc == 2 {
+        loop (i: u64 = a) {
+            if i + 1 >= b { break b }
+            if d[i] == 0 && d[i + 1] == 0 { break i + 2 }
+            continue(i + 2)
+        }
+    } else {
+        loop (i: u64 = a) {
+            if i >= b { break b }
+            if d[i] == 0 { break i + 1 }
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn id3v2_tags(d: [u8], mut tags: Vec<Tag>) {
+    let size = id3v2_size(d)
+    if size == 0 { return }
+    let ver = u8at(d, 3)
+    let end = std.num.min(size, d.len())
+    let pos: u64 = 10
+    if u8at(d, 5) & 0x40 != 0 && ver >= 3 {
+        pos += if ver == 4 { syncsafe(d, 10) } else { be32(d, 10) + 4 }
+    }
+    while pos + 10 <= end {
+        let idlen: u64 = if ver == 2 { 3 } else { 4 }
+        if u8at(d, pos) == 0 { break }
+        let id = text_of(d, pos, pos + idlen)
+        let len = if ver == 2 { be24(d, pos + 3) } else if ver == 4 { syncsafe(d, pos + 4) } else { be32(d, pos + 4) }
+        let hdr: u64 = if ver == 2 { 6 } else { 10 }
+        let s = pos + hdr
+        let e = std.num.min(s + len, end)
+        if len == 0 || s >= end { break }
+        let key = id3_key(id)
+        if !key.is_empty() {
+            let v = id3_text(d, s, e)
+            if key == "genre" && v.starts_with("(") {
+                let close = v.find(")") ?? v.len()
+                let num = std.num.parse_u64(v[1..close].clone()) ?? 999
+                if num < 80 { set_tag(mut tags, key, id3_genre_name(num)) } else { set_tag(mut tags, key, v) }
+            } else {
+                set_tag(mut tags, key, v)
+            }
+        } else if id == "TXXX" || id == "TXX" {
+            let enc = u8at(d, s)
+            let ve = id3_skip_string(d, s + 1, e, enc)
+            let desc = id3_text(d, s, ve)
+            let tmp = std.bytes.Bytes.new()
+            tmp.push_byte(enc.to_u8())
+            let val = id3_text_from(d, enc, ve, e)
+            if !desc.is_empty() { set_tag(mut tags, desc, val) }
+        } else if id == "COMM" || id == "COM" {
+            let enc = u8at(d, s)
+            let ve = id3_skip_string(d, s + 4, e, enc)
+            let desc = id3_text_from(d, enc, s + 4, ve)
+            let val = id3_text_from(d, enc, ve, e)
+            set_tag(mut tags, if desc.is_empty() { "comment" } else { desc }, val)
+        }
+        pos = e
+    }
+}
+
+priv fn id3_text_from(d: [u8], enc: u64, a: u64, b: u64) -> str {
+    if enc == 0 { return latin1_text(d, a, b) }
+    if enc == 3 { return text_of(d, a, b) }
+    if enc == 2 { return utf16_text(d, a, b, true) }
+    if u8at(d, a) == 0xFE && u8at(d, a + 1) == 0xFF { return utf16_text(d, a + 2, b, true) }
+    if u8at(d, a) == 0xFF && u8at(d, a + 1) == 0xFE { return utf16_text(d, a + 2, b, false) }
+    utf16_text(d, a, b, false)
+}
+
+priv fn id3_genre_name(i: u64) -> str {
+    let g = "Blues,Classic Rock,Country,Dance,Disco,Funk,Grunge,Hip-Hop,Jazz,Metal,New Age,Oldies,Other,Pop,R&B,Rap,Reggae,Rock,Techno,Industrial,Alternative,Ska,Death Metal,Pranks,Soundtrack,Euro-Techno,Ambient,Trip-Hop,Vocal,Jazz+Funk,Fusion,Trance,Classical,Instrumental,Acid,House,Game,Sound Clip,Gospel,Noise,AlternRock,Bass,Soul,Punk,Space,Meditative,Instrumental Pop,Instrumental Rock,Ethnic,Gothic,Darkwave,Techno-Industrial,Electronic,Pop-Folk,Eurodance,Dream,Southern Rock,Comedy,Cult,Gangsta,Top 40,Christian Rap,Pop/Funk,Jungle,Native US,Cabaret,New Wave,Psychadelic,Rave,Showtunes,Trailer,Lo-Fi,Tribal,Acid Punk,Acid Jazz,Polka,Retro,Musical,Rock & Roll,Hard Rock"
+    let parts = g.split(",")
+    if i < parts.len() { parts[i].clone() } else { "" }
+}
+
+/// ID3v1 at the end of the file.
+priv fn id3v1_tags(d: [u8], mut tags: Vec<Tag>) {
+    if d.len() < 128 { return }
+    let p = d.len() - 128
+    if !starts_at(d, p, "TAG") { return }
+    let title = latin1_text(d, p + 3, p + 33).trim()
+    let artist = latin1_text(d, p + 33, p + 63).trim()
+    let album = latin1_text(d, p + 63, p + 93).trim()
+    let year = latin1_text(d, p + 93, p + 97).trim()
+    let comment = latin1_text(d, p + 97, p + 127).trim()
+    if !title.is_empty() { set_tag(mut tags, "title", title) }
+    if !artist.is_empty() { set_tag(mut tags, "artist", artist) }
+    if !album.is_empty() { set_tag(mut tags, "album", album) }
+    if !year.is_empty() { set_tag(mut tags, "date", year) }
+    if !comment.is_empty() { set_tag(mut tags, "comment", comment) }
+    if u8at(d, p + 125) == 0 && u8at(d, p + 126) != 0 { set_tag(mut tags, "track", "${u8at(d, p + 126)}") }
+    let g = u8at(d, p + 127)
+    if g < 80 { set_tag(mut tags, "genre", id3_genre_name(g)) }
+}
+
+// ---------- MP3 ----------
+
+/// True when the data (after any ID3v2 tag) starts with MPEG audio frames.
+pub fn is_mpa(d: [u8]) -> bool {
+    let a = id3v2_size(d)
+    let h = mpa_header(d, a)
+    if h.size == 0 { return false }
+    if a > 0 { return true }
+    let h2 = mpa_header(d, a + h.size)
+    h2.size > 0 && h2.layer == h.layer && h2.rate == h.rate
+}
+
+pub fn probe_mp3(d: [u8], full: bool, mut md: Media) {
+    let start0 = id3v2_size(d)
+    // Skip padding or junk before the first frame.
+    let start = loop (i: u64 = start0) {
+        if i + 4 > d.len() || i > start0 + 65536 { break start0 }
+        if mpa_header(d, i).size > 0 && mpa_header(d, i + mpa_header(d, i).size).size > 0 { break i }
+        continue(i + 1)
+    }
+    let h = mpa_header(d, start)
+    if h.size == 0 { return }
+    md.format.format_name = if h.layer == 3 { "mp3" } else if h.layer == 2 { "mp3" } else { "mp3" }
+    md.format.format_long = "MP2/3 (MPEG audio layer 2/3)"
+    md.format.probe_score = if start0 > 0 { 52 } else { 51 }
+    id3v2_tags(d, mut md.format.tags)
+    if md.format.tags.len() == 0 { id3v1_tags(d, mut md.format.tags) }
+    let st = Stream { index: 0, codec_type: "audio" }
+    st.codec_name = if h.layer == 3 { "mp3" } else if h.layer == 2 { "mp2" } else { "mp1" }
+    st.codec_long = codec_long_name(st.codec_name)
+    if h.layer == 3 { st.mime = "mp4a.40.34" }
+    st.sample_fmt = if h.layer == 3 { "fltp" } else { "s16p" }
+    st.sample_rate = h.rate
+    st.channels = h.channels
+    st.channel_layout = if h.channels == 1 { "mono" } else { "stereo" }
+    st.bit_rate = h.bitrate
+    st.time_base = rat(1, 14112000)
+    // Xing / Info / VBRI header in the first frame.
+    let v1 = h.version == 3
+    let side: u64 = if v1 { if h.channels == 1 { 17 } else { 32 } } else { if h.channels == 1 { 9 } else { 17 } }
+    let x = start + 4 + side
+    let frames: u64 = 0
+    let has_frames = false
+    let skip: u64 = 0
+    let pad: u64 = 0
+    let has_lame = false
+    let first_audio = start
+    if tag_at(d, x, "Xing") || tag_at(d, x, "Info") {
+        let flags = be32(d, x + 4)
+        let p = x + 8
+        if flags & 1 != 0 {
+            frames = be32(d, p)
+            has_frames = true
+            p += 4
+        }
+        if flags & 2 != 0 { p += 4 }
+        if flags & 4 != 0 { p += 100 }
+        if flags & 8 != 0 { p += 4 }
+        if starts_at(d, p, "LAME") || starts_at(d, p, "Lavc") || starts_at(d, p, "Lavf") || starts_at(d, p, "L3.9") {
+            let dp = be24(d, p + 21)
+            skip = (dp >> 12) + 529
+            let raw_pad = dp & 0xFFF
+            pad = if raw_pad > 529 { raw_pad - 529 } else { 0 }
+            has_lame = true
+        }
+        first_audio = start + h.size
+    } else if tag_at(d, start + 36, "VBRI") {
+        frames = be32(d, start + 36 + 14)
+        has_frames = true
+        first_audio = start + h.size
+    }
+    if first_audio != start {
+        let fa = mpa_header(d, first_audio)
+        if fa.size > 0 { st.bit_rate = fa.bitrate }
+    }
+    let unit: u64 = 14112000 / h.rate
+    let end = if d.len() >= 128 && starts_at(d, d.len() - 128, "TAG") { d.len() - 128 } else { d.len() }
+    if has_frames && frames > 0 {
+        let total = frames * h.samples
+        let samples = if total > skip + pad { total - skip - pad } else { total }
+        if !has_lame { skip = 0 }
+        st.duration_ts = (samples * unit).to_i64()
+        st.has_duration = true
+        if has_lame {
+            st.start_pts = (skip * unit).to_i64()
+            st.has_start = true
+        } else {
+            st.start_pts = 0
+            st.has_start = true
+        }
+        md.format.duration_us = rescale(samples.to_i64(), 1000000, h.rate.to_i64())
+        md.format.has_duration = true
+    } else {
+        // Constant bit rate: estimate from the file size.
+        let bytes = end - first_audio
+        st.duration_ts = (bytes * 8 * 14112000 / h.bitrate).to_i64()
+        st.has_duration = true
+        st.start_pts = 0
+        st.has_start = true
+        md.format.duration_us = (bytes * 8 * 1000000 / h.bitrate).to_i64()
+        md.format.has_duration = true
+    }
+    md.format.start_us = ts_to_us(st.start_pts, st.time_base)
+    md.format.has_start = true
+    if full {
+        let at = first_audio
+        let ts: i64 = 0
+        let dur = (h.samples * unit).to_i64()
+        loop (guard: u64 = 0) {
+            if at + 4 > end || guard > 10000000 { break }
+            let fh = mpa_header(d, at)
+            if fh.size == 0 { break }
+            let size = std.num.min(fh.size, end - at)
+            md.packets.push(Packet { stream: 0, pts: ts, dts: ts, duration: dur, size, pos: at, key: true })
+            ts += dur
+            at += fh.size
+            continue(guard + 1)
+        }
+        let n = md.packets.len()
+        if n > 0 && has_lame {
+            if skip > 0 {
+                md.packets[0].has_skip = true
+                md.packets[0].skip = skip
+            }
+            if pad > 0 {
+                md.packets[n - 1].has_skip = true
+                md.packets[n - 1].discard = pad
+            }
+        }
+    }
+    md.streams.push(st)
+}
+
+// ---------- FLAC ----------
+
+pub fn is_flac(d: [u8]) -> bool {
+    let a = id3v2_size(d)
+    starts_at(d, a, "fLaC")
+}
+
+priv fn crc8(d: [u8], a: u64, b: u64) -> u64 {
+    let crc: u64 = 0
+    for i in a..b {
+        crc = crc ^ d[i].to_u64()
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 { ((crc << 1) ^ 0x07) & 0xFF } else { (crc << 1) & 0xFF }
+        }
+    }
+    crc
+}
+
+/// Parses a FLAC frame header at `at`: (block size, header ok).
+priv fn flac_frame(d: [u8], at: u64, info_block: u64) -> (u64, bool) {
+    if u8at(d, at) != 0xFF || (u8at(d, at + 1) & 0xFE) != 0xF8 { return (0, false) }
+    let bs_code = u8at(d, at + 2) >> 4
+    let sr_code = u8at(d, at + 2) & 15
+    if bs_code == 0 || sr_code == 15 { return (0, false) }
+    if (u8at(d, at + 3) >> 4) >= 11 { return (0, false) }
+    // UTF-8 coded frame/sample number.
+    let c = u8at(d, at + 4)
+    let n: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else if c < 0xF8 { 4 } else if c < 0xFC { 5 } else if c < 0xFE { 6 } else { 7 }
+    let p = at + 4 + n
+    let bs: u64 = 0
+    if bs_code == 1 { bs = 192 }
+    else if bs_code >= 2 && bs_code <= 5 { bs = 576u64 << (bs_code - 2) }
+    else if bs_code == 6 {
+        bs = u8at(d, p) + 1
+        p += 1
+    } else if bs_code == 7 {
+        bs = be16(d, p) + 1
+        p += 2
+    } else { bs = 256u64 << (bs_code - 8) }
+    if sr_code == 12 { p += 1 } else if sr_code == 13 || sr_code == 14 { p += 2 }
+    if p >= d.len() || crc8(d, at, p) != u8at(d, p) { return (0, false) }
+    let _ = info_block
+    (bs, true)
+}
+
+pub fn probe_flac(d: [u8], full: bool, mut md: Media) {
+    md.format.format_name = "flac"
+    md.format.format_long = "raw FLAC"
+    id3v2_tags(d, mut md.format.tags)
+    let st = Stream { index: 0, codec_type: "audio" }
+    let pos = id3v2_size(d) + 4
+    loop (guard: u64 = 0) {
+        if pos + 4 > d.len() || guard > 1000 { break }
+        let hdr = u8at(d, pos)
+        let ty = hdr & 0x7F
+        let len = be24(d, pos + 1)
+        let s = pos + 4
+        if ty == 0 {
+            flac_streaminfo(d, s, mut st)
+        } else if ty == 4 {
+            vorbis_comments(d, s, std.num.min(s + len, d.len()), mut md.format.tags)
+        }
+        pos = s + len
+        if hdr & 0x80 != 0 { break }
+        continue(guard + 1)
+    }
+    st.codec_long = codec_long_name("flac")
+    st.mime = "flac"
+    st.extradata_size = 34
+    let total = st.nb_frames
+    st.nb_frames = 0
+    st.time_base = rat(1, std.num.max(st.sample_rate, 1).to_i64())
+    st.start_pts = 0
+    st.has_start = true
+    if total > 0 {
+        st.duration_ts = total.to_i64()
+        st.has_duration = true
+        md.format.duration_us = rescale(total.to_i64(), 1000000, st.sample_rate.to_i64())
+        md.format.has_duration = true
+    }
+    md.format.start_us = 0
+    md.format.has_start = true
+    if full {
+        let starts: Vec<u64> = []
+        let sizes: Vec<u64> = []
+        let at = pos
+        while at + 6 < d.len() {
+            let f = flac_frame(d, at, 0)
+            if f.1 {
+                starts.push(at)
+                sizes.push(f.0)
+                at += 6
+            } else {
+                at += 1
+            }
+        }
+        let ts: i64 = 0
+        for i in 0..starts.len() {
+            let e = if i + 1 < starts.len() { starts[i + 1] } else { d.len() }
+            let bs = sizes[i].to_i64()
+            let dur = if total > 0 && ts + bs > total.to_i64() { total.to_i64() - ts } else { bs }
+            md.packets.push(Packet { stream: 0, pts: ts, dts: ts, duration: dur, size: e - starts[i], pos: starts[i], key: true })
+            ts += bs
+        }
+    }
+    md.streams.push(st)
+}
+
+// ---------- Ogg ----------
+
+pub fn is_ogg(d: [u8]) -> bool { starts_at(d, 0, "OggS") }
+
+/// The samples in an Opus packet (from its TOC byte).
+priv fn opus_samples(d: [u8], a: u64, len: u64) -> u64 {
+    if len == 0 { return 0 }
+    let toc = u8at(d, a)
+    let cfg = toc >> 3
+    let fs: u64 = if cfg < 12 {
+        match cfg & 3 { 0 => 480, 1 => 960, 2 => 1920, _ => 2880 }
+    } else if cfg < 16 {
+        if cfg & 1 == 0 { 480 } else { 960 }
+    } else {
+        match cfg & 3 { 0 => 120, 1 => 240, 2 => 480, _ => 960 }
+    }
+    let code = toc & 3
+    let frames: u64 = if code == 0 { 1 } else if code == 3 { u8at(d, a + 1) & 63 } else { 2 }
+    fs * frames
+}
+
+pub struct OggStream {
+    serial: u64 = 0
+    codec: str = ""
+    st: Stream = Stream {}
+    headers: u64 = 0
+    last_granule: i64 = -1
+    pre_skip: u64 = 0
+    pts: i64 = 0
+    started: bool = false
+    bs0: u64 = 0
+    bs1: u64 = 0
+    modes: Vec<bool> = []
+    mode_mask: u64 = 0
+    prev_mask: u64 = 0
+    prev_bs: u64 = 0
+    hdr_lens: Vec<u64> = []
+}
+
+// ---------- Vorbis packet durations (as ffmpeg's vorbis_parser) ----------
+
+/// Bit `j` of the setup header read backwards (the last byte first, high bit first).
+priv fn rbit(d: [u8], a: u64, n: u64, j: u64) -> u64 {
+    (u8at(d, a + n - 1 - j / 8) >> (7 - j % 8)) & 1
+}
+
+priv fn rbits(d: [u8], a: u64, n: u64, j: u64, k: u64) -> u64 {
+    let v: u64 = 0
+    for t in 0..k { v = (v << 1) | rbit(d, a, n, j + t) }
+    v
+}
+
+/// The block flag of each mode, found from the end of the setup header.
+pub fn vorbis_modes(d: [u8], a: u64, n: u64) -> Vec<bool> {
+    let total = n * 8
+    let j: u64 = 0
+    let framing: u64 = 0
+    while total > j + 97 {
+        if rbit(d, a, n, j) == 1 {
+            framing = j + 1
+            break
+        }
+        j += 1
+    }
+    if framing == 0 { return [] }
+    j = framing
+    let count: u64 = 0
+    let last: u64 = 0
+    while total >= j + 97 {
+        if rbits(d, a, n, j, 8) > 63 || rbits(d, a, n, j + 8, 16) != 0 || rbits(d, a, n, j + 24, 16) != 0 { break }
+        j += 41
+        count += 1
+        if count > 64 { break }
+        if rbits(d, a, n, j, 6) + 1 == count { last = count }
+    }
+    if last == 0 { return [] }
+    let rev: Vec<bool> = []
+    j = framing
+    for _ in 0..last {
+        j += 40
+        rev.push(rbit(d, a, n, j) == 1)
+        j += 1
+    }
+    let out: Vec<bool> = []
+    for i in 0..last { out.push(rev[last - 1 - i]) }
+    out
+}
+
+priv fn vorbis_duration(d: [u8], a: u64, len: u64, mut s: OggStream) -> i64 {
+    if len == 0 || s.modes.len() == 0 { return 0 }
+    let b0 = u8at(d, a)
+    if b0 & 1 != 0 { return 0 }
+    let mode = if s.modes.len() == 1 { 0 } else { (b0 & s.mode_mask) >> 1 }
+    if mode >= s.modes.len() { return 0 }
+    let prev = s.prev_bs
+    if s.modes[mode] { prev = if b0 & s.prev_mask != 0 { s.bs1 } else { s.bs0 } }
+    let cur = if s.modes[mode] { s.bs1 } else { s.bs0 }
+    s.prev_bs = cur
+    ((prev + cur) >> 2).to_i64()
+}
+
+priv fn xiph_lace_len(n: u64) -> u64 { n / 255 + 1 }
+
+priv fn ogg_index(v: Vec<OggStream>, serial: u64) -> u64 {
+    for i in 0..v.len() {
+        if v[i].serial == serial { return i }
+    }
+    std.u64.MAX
+}
+
+pub fn probe_ogg(d: [u8], full: bool, mut md: Media) {
+    md.format.format_name = "ogg"
+    md.format.format_long = "Ogg"
+    let streams: Vec<OggStream> = []
+    let pos: u64 = 0
+    // Packet assembly state per page.
+    let pend_start: u64 = 0
+    let pend_size: u64 = 0
+    let pend_serial: u64 = std.u64.MAX
+    let pend_pos: u64 = 0
+    let pkts: Vec<Packet> = []
+    let pkt_page_end: Vec<bool> = []
+    let granules: Vec<i64> = []
+    let pkt_page: Vec<u64> = []
+    let page_no: u64 = 0
+    while pos + 27 <= d.len() {
+        if !starts_at(d, pos, "OggS") {
+            let next = find_bytes(d, pos + 1, "OggS")
+            if next >= d.len() { break }
+            pos = next
+            continue
+        }
+        let flags = u8at(d, pos + 5)
+        let granule = le64(d, pos + 6).to_i64()
+        let serial = le32(d, pos + 14)
+        let nseg = u8at(d, pos + 26)
+        let body = pos + 27 + nseg
+        let si = ogg_index(streams, serial)
+        if si == std.u64.MAX && flags & 2 != 0 {
+            streams.push(OggStream { serial })
+            si = streams.len() - 1
+        }
+        let at = body
+        page_no += 1
+        let page_last_pkt: u64 = std.u64.MAX
+        let cont = flags & 1 != 0
+        if !cont || pend_serial != serial {
+            pend_size = 0
+            pend_start = body
+            pend_pos = pos
+        }
+        for k in 0..nseg {
+            let lace = u8at(d, pos + 27 + k)
+            if pend_size == 0 {
+                pend_start = at
+                if !(k == 0 && cont) { pend_pos = pos }
+            }
+            pend_size += lace
+            at += lace
+            pend_serial = serial
+            if lace < 255 {
+                if si != std.u64.MAX {
+                    let before = pkts.len()
+                    ogg_packet(d, pend_start, pend_size, pend_pos, si, mut streams, mut md.format.tags, full, mut pkts)
+                    if pkts.len() > before {
+                        pkt_page_end.push(false)
+                        granules.push(-1)
+                        pkt_page.push(page_no)
+                        page_last_pkt = pkts.len() - 1
+                    }
+                }
+                pend_size = 0
+            }
+        }
+        let complete = body + ogg_body_len(d, pos, nseg) <= d.len()
+        if page_last_pkt != std.u64.MAX {
+            granules[page_last_pkt] = granule
+            pkt_page_end[page_last_pkt] = true
+        }
+        if si != std.u64.MAX && granule >= 0 && complete { streams[si].last_granule = granule }
+        pos = body + ogg_body_len(d, pos, nseg)
+    }
+    // Streams.
+    let max_end: i64 = 0
+    for i in 0..streams.len() {
+        let s = streams[i].st.clone()
+        s.index = i
+        s.codec_long = codec_long_name(s.codec_name)
+        let rate = std.num.max(s.sample_rate, 1)
+        if s.codec_type == "video" {
+            s.time_base = s.time_base
+        } else {
+            s.time_base = rat(1, rate.to_i64())
+        }
+        s.start_pts = 0
+        s.has_start = true
+        let g = streams[i].last_granule
+        if g > 0 && s.codec_type == "audio" {
+            s.duration_ts = g
+            s.has_duration = true
+            let end_us = rescale(g - streams[i].pre_skip.to_i64() + s.initial_padding.to_i64(), 1000000, rate.to_i64())
+            let _ = end_us
+            let us = rescale(g, 1000000, rate.to_i64())
+            if us > max_end { max_end = us }
+        }
+        md.streams.push(s)
+    }
+    md.format.start_us = 0
+    md.format.has_start = streams.len() > 0
+    if max_end > 0 {
+        md.format.duration_us = max_end
+        md.format.has_duration = true
+    }
+    if full {
+        // Time stamps: Opus/FLAC/Vorbis packets run from -pre_skip; the page granule trims the end.
+        let next_pts: Vec<i64> = []
+        for i in 0..streams.len() { next_pts.push(-(streams[i].pre_skip.to_i64())) }
+        // Vorbis: the first page granule minus the durations of the packets in that page.
+        for i in 0..streams.len() {
+            if streams[i].codec != "vorbis" { continue }
+            let first = loop (k: u64 = 0) {
+                if k >= pkts.len() { break std.u64.MAX }
+                if pkts[k].stream == i { break k }
+                continue(k + 1)
+            }
+            if first == std.u64.MAX { continue }
+            let pg = pkt_page[first]
+            let sum: i64 = 0
+            let g: i64 = -1
+            for k in first..pkts.len() {
+                if pkts[k].stream != i || pkt_page[k] != pg { continue }
+                sum += pkts[k].duration
+                if granules[k] >= 0 { g = granules[k] }
+            }
+            if g >= 0 { next_pts[i] = g - sum }
+        }
+        let last_of: Vec<u64> = []
+        for _ in 0..streams.len() { last_of.push(std.u64.MAX) }
+        for k in 0..pkts.len() { last_of[pkts[k].stream] = k }
+        for k in 0..pkts.len() {
+            let p = pkts[k]
+            let si = p.stream
+            p.pts = next_pts[si]
+            p.dts = p.pts
+            next_pts[si] = next_pts[si] + p.duration
+            if granules[k] >= 0 && streams[si].codec == "opus" {
+                let end = granules[k] - streams[si].pre_skip.to_i64()
+                if p.pts + p.duration > end && end > p.pts {
+                    p.has_skip = true
+                    p.discard = (p.pts + p.duration - end).to_u64()
+                    p.duration = end - p.pts
+                }
+            }
+            if granules[k] >= 0 && streams[si].codec == "vorbis" && last_of[si] == k {
+                let end = granules[k]
+                if p.pts + p.duration > end && end > p.pts {
+                    p.has_skip = true
+                    p.discard = (p.pts + p.duration - end).to_u64()
+                    p.duration = end - p.pts
+                }
+            }
+            if streams[si].codec == "vorbis" && pkts_first(pkts, k) { p.meta = true }
+            if k == 0 || pkts_first(pkts, k) {
+                if streams[si].pre_skip > 0 {
+                    p.has_skip = true
+                    p.skip = streams[si].pre_skip
+                }
+            }
+            md.packets.push(p)
+        }
+    }
+}
+
+priv fn pkts_first(v: Vec<Packet>, k: u64) -> bool {
+    for j in 0..k {
+        if v[j].stream == v[k].stream { return false }
+    }
+    true
+}
+
+priv fn ogg_last_packet(d: [u8], pos: u64, k: u64, nseg: u64) -> bool {
+    for j in k + 1..nseg {
+        let _ = u8at(d, pos + 27 + j)
+        return false
+    }
+    true
+}
+
+priv fn ogg_body_len(d: [u8], pos: u64, nseg: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..nseg { n += u8at(d, pos + 27 + k) }
+    n
+}
+
+/// One complete Ogg packet.
+priv fn ogg_packet(d: [u8], a: u64, len: u64, page: u64, si: u64, mut streams: Vec<OggStream>, mut ftags: Vec<Tag>, full: bool, mut pkts: Vec<Packet>) {
+    let h = streams[si].headers
+    if h == 0 {
+        if starts_at(d, a, "OpusHead") {
+            streams[si].codec = "opus"
+            streams[si].st.codec_type = "audio"
+            opus_head(d, a, len, mut streams[si].st)
+            streams[si].pre_skip = le16(d, a + 10)
+        } else if starts_at(d, a + 1, "vorbis") && u8at(d, a) == 1 {
+            streams[si].codec = "vorbis"
+            streams[si].st.codec_type = "audio"
+            vorbis_id(d, a, mut streams[si].st)
+            streams[si].st.mime = "vorbis"
+            streams[si].bs0 = 1u64 << (u8at(d, a + 28) & 15)
+            streams[si].bs1 = 1u64 << (u8at(d, a + 28) >> 4)
+            streams[si].prev_bs = streams[si].bs0
+            streams[si].hdr_lens.push(len)
+        } else if starts_at(d, a, "\x7FFLAC") {
+            streams[si].codec = "flac"
+            streams[si].st.codec_type = "audio"
+            flac_streaminfo(d, a + 17, mut streams[si].st)
+            streams[si].st.nb_frames = 0
+            streams[si].st.extradata_size = 34
+            streams[si].st.mime = "flac"
+        } else if starts_at(d, a + 1, "theora") && u8at(d, a) == 0x80 {
+            streams[si].codec = "theora"
+            streams[si].st.codec_type = "video"
+            streams[si].st.codec_name = "theora"
+            let w = be24(d, a + 14)
+            let hgt = be24(d, a + 17)
+            streams[si].st.width = w
+            streams[si].st.height = hgt
+            streams[si].st.coded_width = be16(d, a + 10) << 4
+            streams[si].st.coded_height = be16(d, a + 12) << 4
+            let fnum = be32(d, a + 22).to_i64()
+            let fd = be32(d, a + 26).to_i64()
+            if fnum > 0 && fd > 0 {
+                streams[si].st.r_frame_rate = reduce(fnum, fd)
+                streams[si].st.avg_frame_rate = reduce(fnum, fd)
+                streams[si].st.time_base = reduce(fd, fnum)
+            }
+            streams[si].st.pix_fmt = "yuv420p"
+        } else {
+            streams[si].codec = "unknown"
+        }
+        streams[si].headers = 1
+        return
+    }
+    if h == 1 {
+        let c = streams[si].codec.clone()
+        let tags: Vec<Tag> = []
+        if c == "opus" && starts_at(d, a, "OpusTags") {
+            vorbis_comments(d, a + 8, a + len, mut tags)
+            streams[si].headers = 2
+        } else if c == "vorbis" && u8at(d, a) == 3 {
+            vorbis_comments(d, a + 7, a + len, mut tags)
+            streams[si].headers = 2
+            // ffmpeg keeps only the vendor string of the comment header in the extradata.
+            streams[si].hdr_lens.push(7 + 4 + le32(d, a + 7) + 4 + 1)
+        } else if c == "flac" && (u8at(d, a) & 0x7F) == 4 {
+            vorbis_comments(d, a + 4, a + len, mut tags)
+            streams[si].headers = 2
+        } else if c == "theora" && u8at(d, a) == 0x81 {
+            vorbis_comments(d, a + 7, a + len, mut tags)
+            streams[si].headers = 2
+        } else {
+            streams[si].headers = 2
+        }
+        for t in tags { set_tag(mut streams[si].st.tags, t.key, t.value) }
+        return
+    }
+    if streams[si].codec == "vorbis" && h == 2 && u8at(d, a) == 5 {
+        streams[si].headers = 3
+        streams[si].hdr_lens.push(len)
+        let modes = vorbis_modes(d, a, len)
+        let mc = modes.len()
+        streams[si].modes = modes
+        if mc > 0 {
+            // av_log2(mc - 1) + 1 bits for the mode number.
+            let l2 = loop (b: u64 = 0) {
+                if (mc - 1) >> (b + 1) == 0 { break b }
+                continue(b + 1)
+            }
+            streams[si].mode_mask = ((1u64 << (l2 + 1)) - 1) << 1
+            streams[si].prev_mask = (streams[si].mode_mask | 1) + 1
+        }
+        let hl = streams[si].hdr_lens.clone()
+        if hl.len() == 3 {
+            streams[si].st.extradata_size = 1 + xiph_lace_len(hl[0]) + xiph_lace_len(hl[1]) + hl[0] + hl[1] + hl[2]
+        }
+        return
+    }
+    if streams[si].codec == "theora" && h == 2 && u8at(d, a) == 0x82 {
+        streams[si].headers = 3
+        return
+    }
+    if !full { return }
+    let dur: i64 = if streams[si].codec == "opus" { opus_samples(d, a, len).to_i64() } else if streams[si].codec == "flac" { flac_frame(d, a, 0).0.to_i64() } else if streams[si].codec == "vorbis" { vorbis_duration(d, a, len, mut streams[si]) } else { 0 }
+    let key = streams[si].codec != "theora" || (u8at(d, a) & 0x40) == 0
+    pkts.push(Packet { stream: si, pts: 0, dts: 0, duration: dur, size: len, pos: page, key })
+}

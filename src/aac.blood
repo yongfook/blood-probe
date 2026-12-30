@@ -1,0 +1,148 @@
+/// AAC AudioSpecificConfig (ISO/IEC 14496-3 1.6.2.1) and the MP4 esds descriptor.
+namespace blood_probe
+
+pub fn aac_rate(i: u64) -> u64 {
+    match i {
+        0 => 96000, 1 => 88200, 2 => 64000, 3 => 48000, 4 => 44100, 5 => 32000,
+        6 => 24000, 7 => 22050, 8 => 16000, 9 => 12000, 10 => 11025, 11 => 8000,
+        12 => 7350, _ => 0,
+    }
+}
+
+pub fn aac_profile_name(aot: u64) -> str {
+    match aot {
+        1 => "Main",
+        2 => "LC",
+        3 => "SSR",
+        4 => "LTP",
+        5 => "HE-AAC",
+        29 => "HE-AACv2",
+        23 => "LD",
+        39 => "ELD",
+        42 => "xHE-AAC",
+        _ => "",
+    }
+}
+
+/// The channel layout for an AAC channel configuration.
+pub fn aac_layout(cfg: u64) -> (u64, str) {
+    match cfg {
+        1 => (1, "mono"),
+        2 => (2, "stereo"),
+        3 => (3, "3.0"),
+        4 => (4, "4.0"),
+        5 => (5, "5.0"),
+        6 => (6, "5.1"),
+        7 => (8, "7.1(wide)"),
+        11 => (7, "6.1(back)"),
+        12 => (8, "7.1"),
+        13 => (24, "22.2"),
+        14 => (8, "7.1(top)"),
+        _ => (0, ""),
+    }
+}
+
+/// Reads an AudioSpecificConfig from `d[a..b]`.
+pub fn aac_asc(d: [u8], a: u64, b: u64, mut st: Stream) {
+    st.codec_name = "aac"
+    st.sample_fmt = "fltp"
+    st.extradata_size = b - a
+    let bits = Bits.of(copy_range(d, a, b))
+    let aot = bits.u(5)
+    if aot == 31 { aot = 32 + bits.u(6) }
+    let fi = bits.u(4)
+    let rate = if fi == 15 { bits.u(24) } else { aac_rate(fi) }
+    let cfg = bits.u(4)
+    let shown = aot
+    if aot == 5 || aot == 29 {
+        let ei = bits.u(4)
+        let er = if ei == 15 { bits.u(24) } else { aac_rate(ei) }
+        if er > 0 { rate = er }
+        let inner = bits.u(5)
+        if inner == 22 { cfg = bits.u(4) }
+    }
+    st.profile = aac_profile_name(shown)
+    st.mime = "mp4a.40.$shown"
+    if rate > 0 { st.sample_rate = rate }
+    let lay = aac_layout(cfg)
+    if lay.0 > 0 {
+        st.channels = lay.0
+        st.channel_layout = lay.1
+    }
+    if aot == 29 && st.channels == 1 {
+        st.channels = 2
+        st.channel_layout = "stereo"
+    }
+}
+
+/// The length of an MP4 descriptor at `at`: (length, header bytes including the tag).
+pub fn desc_len(d: [u8], at: u64) -> (u64, u64) {
+    loop (i: u64 = 0, v: u64 = 0) {
+        if i >= 4 { break (v, 1 + i) }
+        let c = u8at(d, at + 1 + i)
+        let nv = (v << 7) | (c & 0x7F)
+        if c & 0x80 == 0 { break (nv, 2 + i) }
+        continue(i + 1, nv)
+    }
+}
+
+/// Reads an esds payload (`d[a..b]`, after the full box header). Returns the
+/// objectTypeIndication and the average bit rate.
+pub fn esds(d: [u8], a: u64, b: u64, mut st: Stream) -> (u64, u64) {
+    let p = a
+    if u8at(d, p) == 3 {
+        let l = desc_len(d, p)
+        p += l.1 + 2
+        let flags = u8at(d, p)
+        p += 1
+        if flags & 0x80 != 0 { p += 2 }
+        if flags & 0x40 != 0 { p += 1 + u8at(d, p) }
+        if flags & 0x20 != 0 { p += 2 }
+    }
+    if u8at(d, p) != 4 { return (0, 0) }
+    let l4 = desc_len(d, p)
+    p += l4.1
+    let oti = u8at(d, p)
+    let avg = be32(d, p + 9)
+    p += 13
+    if u8at(d, p) == 5 {
+        let l5 = desc_len(d, p)
+        let s = p + l5.1
+        let e = std.num.min(s + l5.0, b)
+        if oti == 0x40 || oti == 0x66 || oti == 0x67 || oti == 0x68 {
+            aac_asc(d, s, e, mut st)
+        } else {
+            st.extradata_size = e - s
+        }
+    }
+    (oti, avg)
+}
+
+/// The codec for an MPEG-4 objectTypeIndication.
+pub fn oti_codec(oti: u64) -> str {
+    match oti {
+        0x20 => "mpeg4",
+        0x21 => "h264",
+        0x23 => "hevc",
+        0x40 | 0x66 | 0x67 | 0x68 => "aac",
+        0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 => "mpeg2video",
+        0x6A => "mpeg1video",
+        0x69 | 0x6B => "mp3",
+        0x6C => "mjpeg",
+        0xA5 => "ac3",
+        0xA6 => "eac3",
+        0xA9 => "dts",
+        0xAD => "opus",
+        0xDD => "vorbis",
+        _ => "",
+    }
+}
+
+test "aac lc mono 48k" {
+    let st = Stream {}
+    aac_asc(b"\x11\x88", 0, 2, mut st)
+    assert st.profile == "LC"
+    assert st.sample_rate == 48000
+    assert st.channels == 1
+    assert st.mime == "mp4a.40.2"
+}

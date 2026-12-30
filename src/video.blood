@@ -1,0 +1,481 @@
+/// HEVC (hvcC + SPS), AV1 (av1C + sequence header) and VP9 (vpcC + frame header).
+namespace blood_probe
+
+pub fn hevc_profile_name(p: u64) -> str {
+    match p {
+        1 => "Main",
+        2 => "Main 10",
+        3 => "Main Still Picture",
+        4 => "Rext",
+        9 => "SCC",
+        _ => "",
+    }
+}
+
+/// Reads an hvcC record (`d[a..b]`).
+pub fn hevc_hvcc(d: [u8], a: u64, b: u64, mut st: Stream) {
+    st.codec_name = "hevc"
+    st.extradata_size = b - a
+    st.profile = hevc_profile_name(u8at(d, a + 1) & 31)
+    st.level = u8at(d, a + 12).to_i64()
+    st.has_level = true
+    let chroma = u8at(d, a + 16) & 3
+    let depth = (u8at(d, a + 17) & 7) + 8
+    st.pix_fmt = yuv_fmt(chroma, depth, false)
+    let n = u8at(d, a + 22)
+    let p = a + 23
+    let done = false
+    for _ in 0..n {
+        if p + 3 > b { break }
+        let ty = u8at(d, p) & 63
+        let count = be16(d, p + 1)
+        p += 3
+        for _ in 0..count {
+            let len = be16(d, p)
+            p += 2
+            if ty == 33 && !done && p + len <= b {
+                hevc_sps(d[p..p + len], mut st)
+                done = true
+            }
+            p += len
+        }
+    }
+}
+
+priv fn hevc_scaling(mut b: Bits) {
+    for size_id in 0..4u64 {
+        let step: u64 = if size_id == 3 { 3 } else { 1 }
+        let m: u64 = 0
+        while m < 6 {
+            if !b.flag() {
+                let _ = b.ue()
+            } else {
+                let coefs = std.num.min(64u64, 1u64 << (4 + (size_id << 1)))
+                if size_id > 1 { let _ = b.se() }
+                for _ in 0..coefs { let _ = b.se() }
+            }
+            m += step
+        }
+    }
+}
+
+/// Reads an HEVC SPS NAL unit (with its 2-byte header).
+pub fn hevc_sps(nal: [u8], mut st: Stream) {
+    let b = Bits.of(unescape_rbsp(nal, 2, nal.len()))
+    b.skip(4)
+    let max_sub = b.u(3)
+    b.skip(1)
+    b.skip(3)
+    let pidc = b.u(5)
+    b.skip(32)
+    let progressive_src = b.flag()
+    let interlaced_src = b.flag()
+    b.skip(46)
+    let level = b.u(8)
+    let sub_prof: Vec<bool> = []
+    let sub_lvl: Vec<bool> = []
+    for _ in 0..max_sub {
+        sub_prof.push(b.flag())
+        sub_lvl.push(b.flag())
+    }
+    if max_sub > 0 {
+        for _ in max_sub..8 { b.skip(2) }
+    }
+    for i in 0..max_sub {
+        if sub_prof[i] { b.skip(88) }
+        if sub_lvl[i] { b.skip(8) }
+    }
+    let _ = b.ue()
+    let chroma = b.ue()
+    if chroma == 3 { b.skip(1) }
+    let w = b.ue()
+    let h = b.ue()
+    if b.flag() {
+        let sw: u64 = if chroma == 1 || chroma == 2 { 2 } else { 1 }
+        let sh: u64 = if chroma == 1 { 2 } else { 1 }
+        let cl = b.ue() * sw
+        let cr = b.ue() * sw
+        let ct = b.ue() * sh
+        let cb = b.ue() * sh
+        if cl + cr < w { w = w - cl - cr }
+        if ct + cb < h { h = h - ct - cb }
+    }
+    let depth = b.ue() + 8
+    let _ = b.ue()
+    let poc_bits = b.ue() + 4
+    let ordering = b.flag()
+    let reorder: u64 = 0
+    let from = if ordering { 0 } else { max_sub }
+    for _ in from..max_sub + 1 {
+        let _ = b.ue()
+        reorder = b.ue()
+        let _ = b.ue()
+    }
+    st.width = w
+    st.height = h
+    st.coded_width = w
+    st.coded_height = h
+    if pidc > 0 { st.profile = hevc_profile_name(pidc) }
+    st.level = level.to_i64()
+    st.has_level = true
+    st.has_b_frames = reorder.to_i64()
+    // The HEVC parser leaves the field order unknown (MP4 'fiel' or Matroska can set it).
+    let _ = progressive_src && interlaced_src
+    st.field_order = ""
+    st.color_range = "tv"
+    if chroma == 1 { st.chroma_location = "left" }
+    let full = false
+    let gbr = false
+    let _ = b.ue()
+    let _ = b.ue()
+    let _ = b.ue()
+    let _ = b.ue()
+    let _ = b.ue()
+    let _ = b.ue()
+    if b.flag() {
+        if b.flag() { hevc_scaling(mut b) }
+    }
+    b.skip(2)
+    if b.flag() {
+        b.skip(8)
+        let _ = b.ue()
+        let _ = b.ue()
+        b.skip(1)
+    }
+    let nst = std.num.min(b.ue(), 64)
+    let ndp: Vec<u64> = []
+    for i in 0..nst {
+        let inter = if i != 0 { b.flag() } else { false }
+        if inter {
+            b.skip(1)
+            let _ = b.ue()
+            let refn = ndp[i - 1]
+            let cnt: u64 = 0
+            for _ in 0..refn + 1 {
+                let used = b.flag()
+                let use_delta = if !used { b.flag() } else { true }
+                if used || use_delta { cnt += 1 }
+            }
+            ndp.push(cnt)
+        } else {
+            let neg = std.num.min(b.ue(), 16)
+            let pos = std.num.min(b.ue(), 16)
+            for _ in 0..neg + pos {
+                let _ = b.ue()
+                b.skip(1)
+            }
+            ndp.push(neg + pos)
+        }
+    }
+    if b.flag() {
+        let n = std.num.min(b.ue(), 32)
+        for _ in 0..n {
+            b.skip(poc_bits)
+            b.skip(1)
+        }
+    }
+    b.skip(2)
+    if b.flag() {
+        if b.flag() {
+            let idc = b.u(8)
+            if idc == 255 {
+                let sw = b.u(16).to_i64()
+                let sh = b.u(16).to_i64()
+                if sw > 0 && sh > 0 { st.sar = reduce(sw, sh) }
+            } else {
+                st.sar = sar_table(idc)
+            }
+        }
+        if b.flag() { b.skip(1) }
+        if b.flag() {
+            b.skip(3)
+            full = b.flag()
+            st.color_range = if full { "pc" } else { "tv" }
+            if b.flag() {
+                let prim = b.u(8)
+                let trc = b.u(8)
+                let mat = b.u(8)
+                set_colour(mut st, prim, trc, mat)
+                gbr = mat == 0
+            }
+        }
+        if b.flag() {
+            let loc = chroma_loc_name(b.ue())
+            let _ = b.ue()
+            if loc != "unspecified" { st.chroma_location = loc }
+        }
+        b.skip(1)
+        let field_seq = b.flag()
+        if field_seq { st.field_order = "" }
+        let _ = gbr
+        b.skip(1)
+        if b.flag() {
+            let _ = b.ue()
+            let _ = b.ue()
+            let _ = b.ue()
+            let _ = b.ue()
+        }
+        if b.flag() {
+            let units = b.u(32)
+            let scale = b.u(32)
+            if units > 0 && scale > 0 { st.r_frame_rate = reduce(scale.to_i64(), units.to_i64()) }
+        }
+    }
+    st.pix_fmt = if gbr && chroma == 3 { if depth > 8 { "gbrp${depth}le" } else { "gbrp" } } else { yuv_fmt(chroma, depth, full) }
+}
+
+/// Finds the first HEVC SPS in an Annex B byte stream.
+pub fn hevc_annexb(d: [u8], a: u64, b: u64, mut st: Stream) -> bool {
+    let e = lim(d, b)
+    loop (i: u64 = a) {
+        if i + 5 >= e { break false }
+        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
+            let t = (d[i + 3] >> 1) & 63
+            if t == 33 {
+                let end = loop (j: u64 = i + 5) {
+                    if j + 3 >= e { break e }
+                    if d[j] == 0 && d[j + 1] == 0 && (d[j + 2] == 1 || (d[j + 2] == 0 && d[j + 3] == 1)) { break j }
+                    continue(j + 1)
+                }
+                hevc_sps(d[i + 3..end], mut st)
+                break true
+            }
+            continue(i + 3)
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn av1_profile_name(p: u64) -> str {
+    match p {
+        0 => "Main",
+        1 => "High",
+        2 => "Professional",
+        _ => "",
+    }
+}
+
+/// Reads an av1C record and the sequence header OBU inside it.
+pub fn av1_av1c(d: [u8], a: u64, b: u64, mut st: Stream) {
+    st.codec_name = "av1"
+    st.extradata_size = b - a
+    let b1 = u8at(d, a + 1)
+    let b2 = u8at(d, a + 2)
+    let prof = b1 >> 5
+    let lvl = b1 & 31
+    let tier = b2 >> 7
+    let hbd = (b2 >> 6) & 1
+    let twelve = (b2 >> 5) & 1
+    let mono = (b2 >> 4) & 1
+    let ssx = (b2 >> 3) & 1
+    let ssy = (b2 >> 2) & 1
+    let depth: u64 = if prof == 2 && hbd == 1 { if twelve == 1 { 12 } else { 10 } } else if hbd == 1 { 10 } else { 8 }
+    let chroma: u64 = if mono == 1 { 0 } else if ssx == 1 && ssy == 1 { 1 } else if ssx == 1 { 2 } else { 3 }
+    st.profile = av1_profile_name(prof)
+    st.level = lvl.to_i64()
+    st.has_level = true
+    st.pix_fmt = yuv_fmt(chroma, depth, false)
+    st.mime = "av01.$prof.${pad(lvl.to_i64(), 2)}${if tier == 1 { "H" } else { "M" }}.${pad(depth.to_i64(), 2)}"
+    st.color_range = "tv"
+    st.chroma_location = "unspecified"
+    st.field_order = "progressive"
+    if st.sar.num == 0 { st.sar = rat(1, 1) }
+    av1_obus(d, a + 4, b, mut st)
+}
+
+/// Finds a sequence header OBU in `d[a..b]` and reads it.
+pub fn av1_obus(d: [u8], a: u64, b: u64, mut st: Stream) {
+    let p = a
+    for _ in 0..16 {
+        if p + 1 >= b { return }
+        let h = u8at(d, p)
+        let ty = (h >> 3) & 15
+        let ext = (h >> 2) & 1
+        let has_size = (h >> 1) & 1
+        let q = p + 1 + ext
+        let size = b - q
+        if has_size == 1 {
+            let l = leb128(d, q)
+            size = l.0
+            q += l.1
+        }
+        if ty == 1 {
+            av1_seq(copy_range(d, q, q + size), mut st)
+            return
+        }
+        p = q + size
+    }
+}
+
+priv fn uvlc(mut b: Bits) -> u64 {
+    let lz = loop (z: u64 = 0) {
+        if z >= 32 || b.left() == 0 { break 32 }
+        if b.flag() { break z }
+        continue(z + 1)
+    }
+    if lz >= 32 { 0 } else { b.u(lz) + (1u64 << lz) - 1 }
+}
+
+/// AV1 sequence_header_obu (5.5).
+pub fn av1_seq(move data: Vec<u8>, mut st: Stream) {
+    let b = Bits.of(move data)
+    let prof = b.u(3)
+    b.skip(1)
+    let reduced = b.flag()
+    if reduced {
+        b.skip(5)
+    } else {
+        let dmi = false
+        let blen: u64 = 0
+        if b.flag() {
+            let units = b.u(32)
+            let scale = b.u(32)
+            if units > 0 && scale > 0 { st.r_frame_rate = reduce(scale.to_i64(), units.to_i64()) }
+            if b.flag() { let _ = uvlc(mut b) }
+            dmi = b.flag()
+            if dmi {
+                blen = b.u(5) + 1
+                b.skip(32)
+                b.skip(10)
+            }
+        }
+        let idd = b.flag()
+        let ops = b.u(5) + 1
+        for _ in 0..ops {
+            b.skip(12)
+            let lv = b.u(5)
+            if lv > 7 { b.skip(1) }
+            if dmi {
+                if b.flag() {
+                    b.skip(blen * 2)
+                    b.skip(1)
+                }
+            }
+            if idd {
+                if b.flag() { b.skip(4) }
+            }
+        }
+    }
+    let wb = b.u(4) + 1
+    let hb = b.u(4) + 1
+    let w = b.u(wb) + 1
+    let h = b.u(hb) + 1
+    st.width = w
+    st.height = h
+    st.coded_width = w
+    st.coded_height = h
+    if !reduced {
+        if b.flag() { b.skip(7) }
+    }
+    b.skip(3)
+    if !reduced {
+        b.skip(4)
+        let order_hint = b.flag()
+        if order_hint { b.skip(2) }
+        let force_sct = if b.flag() { 2u64 } else { b.u(1) }
+        if force_sct > 0 {
+            if !b.flag() { b.skip(1) }
+        }
+        if order_hint { b.skip(3) }
+    }
+    b.skip(3)
+    // color_config
+    let hbd = b.flag()
+    let depth: u64 = if prof == 2 && hbd { if b.flag() { 12 } else { 10 } } else if hbd { 10 } else { 8 }
+    let mono = if prof == 1 { false } else { b.flag() }
+    let prim: u64 = 2
+    let trc: u64 = 2
+    let mat: u64 = 2
+    if b.flag() {
+        prim = b.u(8)
+        trc = b.u(8)
+        mat = b.u(8)
+    }
+    let full = false
+    if mono {
+        full = b.flag()
+    } else if prim == 1 && trc == 13 && mat == 0 {
+        full = true
+    } else {
+        full = b.flag()
+        if prof == 0 {
+            let csp = b.u(2)
+            st.chroma_location = match csp { 1 => "left", 2 => "topleft", _ => "unspecified" }
+        }
+    }
+    set_colour(mut st, prim, trc, mat)
+    st.color_range = if full { "pc" } else { "tv" }
+    st.bits_per_raw_sample = 0
+    let _ = depth
+}
+
+/// Reads a vpcC (VP codec configuration) box payload.
+pub fn vp9_vpcc(d: [u8], a: u64, b: u64, mut st: Stream) {
+    if st.codec_name.is_empty() { st.codec_name = "vp9" }
+    let prof = u8at(d, a + 4)
+    let lvl = u8at(d, a + 5)
+    let x = u8at(d, a + 6)
+    let depth = x >> 4
+    let cs = (x >> 1) & 7
+    let full = x & 1 == 1
+    st.profile = "Profile $prof"
+    st.level = lvl.to_i64()
+    st.has_level = true
+    let chroma: u64 = if cs <= 1 { 1 } else if cs == 2 { 2 } else { 3 }
+    st.pix_fmt = yuv_fmt(chroma, depth, false)
+    st.color_range = if full { "pc" } else { "tv" }
+    set_colour(mut st, u8at(d, a + 7), u8at(d, a + 8), u8at(d, a + 9))
+    st.mime = "vp09.${pad(prof.to_i64(), 2)}.${pad(lvl.to_i64(), 2)}.${pad(depth.to_i64(), 2)}"
+    st.field_order = "progressive"
+    if st.sar.num == 0 { st.sar = rat(1, 1) }
+}
+
+/// Reads an uncompressed VP9 key frame header (`d[a..b]`).
+pub fn vp9_frame(d: [u8], a: u64, b: u64, mut st: Stream) {
+    let bits = Bits.of(copy_range(d, a, std.num.min(b, a + 32)))
+    if bits.u(2) != 2 { return }
+    let lo = bits.u(1)
+    let hi = bits.u(1)
+    let prof = (hi << 1) | lo
+    if prof == 3 { bits.skip(1) }
+    if bits.flag() { return }
+    let key = !bits.flag()
+    bits.skip(2)
+    st.profile = "Profile $prof"
+    if !key { return }
+    if bits.u(24) != 0x498342 { return }
+    let depth: u64 = if prof >= 2 { if bits.flag() { 12 } else { 10 } } else { 8 }
+    let cs = bits.u(3)
+    let chroma: u64 = 1
+    let full = false
+    if cs != 7 {
+        full = bits.flag()
+        if prof == 1 || prof == 3 {
+            let sx = bits.u(1)
+            let sy = bits.u(1)
+            bits.skip(1)
+            chroma = if sx == 1 && sy == 1 { 1 } else if sx == 1 { 2 } else { 3 }
+        }
+    } else {
+        full = true
+        chroma = 3
+        if prof == 1 || prof == 3 { bits.skip(1) }
+    }
+    st.color_space = match cs { 1 => "bt470bg", 2 => "bt709", 3 => "smpte170m", 4 => "smpte240m", 5 => "bt2020nc", 7 => "gbr", _ => "" }
+    st.color_range = if full { "pc" } else { "tv" }
+    st.pix_fmt = if cs == 7 { if depth > 8 { "gbrp${depth}le" } else { "gbrp" } } else { yuv_fmt(chroma, depth, false) }
+    let w = bits.u(16) + 1
+    let h = bits.u(16) + 1
+    if st.width == 0 {
+        st.width = w
+        st.height = h
+    }
+    st.coded_width = w
+    st.coded_height = h
+    st.field_order = "progressive"
+    if !st.has_level {
+        st.level = -99
+        st.has_level = true
+    }
+    st.mime = "vp09.${pad(prof.to_i64(), 2)}.20.${pad(depth.to_i64(), 2)}"
+}

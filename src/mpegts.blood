@@ -1,0 +1,589 @@
+/// MPEG-2 Transport Stream demuxer: PAT, PMT, SDT, PES and elementary stream framing.
+namespace blood_probe
+
+/// The TS packet size (188, 192 or 204) and the sync offset in a packet, or (0, 0).
+pub fn ts_layout(d: [u8]) -> (u64, u64) {
+    for cand in [(188u64, 0u64), (192, 4), (204, 0)] {
+        let n = std.num.min(d.len() / cand.0, 8)
+        if n < 2 { continue }
+        let ok = loop (k: u64 = 0) {
+            if k >= n { break true }
+            if u8at(d, k * cand.0 + cand.1) != 0x47 { break false }
+            continue(k + 1)
+        }
+        if ok { return cand }
+    }
+    (0, 0)
+}
+
+pub fn is_ts(d: [u8]) -> bool { ts_layout(d).0 > 0 }
+
+/// One elementary stream PID and its PES assembly state.
+pub struct TsPid {
+    pid: u64 = 0
+    stream: u64 = 0
+    stream_type: u64 = 0
+    codec: str = ""
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pos: u64 = 0
+    active: bool = false
+    pes_len: u64 = 0
+    held: Packet = Packet { stream: 0, pts: 0, dts: 0, size: 0, pos: 0, key: false }
+    has_held: bool = false
+    got_info: bool = false
+    frames: u64 = 0
+    bit_rate: i64 = 0
+    last_pes_pts: Vec<(u64, i64)> = []
+}
+
+priv fn pts33(d: [u8], at: u64) -> i64 {
+    let v = ((u8at(d, at) >> 1) & 7) << 30 | (be16(d, at + 1) >> 1) << 15 | (be16(d, at + 3) >> 1)
+    v.to_i64()
+}
+
+priv fn ts_codec(stream_type: u64, reg: str, desc_ac3: bool, desc_eac3: bool) -> (str, str) {
+    match stream_type {
+        0x01 => ("video", "mpeg1video"),
+        0x02 => ("video", "mpeg2video"),
+        0x03 | 0x04 => ("audio", "mp3"),
+        0x0F => ("audio", "aac"),
+        0x11 => ("audio", "aac_latm"),
+        0x10 => ("video", "mpeg4"),
+        0x1B => ("video", "h264"),
+        0x24 => ("video", "hevc"),
+        0x81 => ("audio", "ac3"),
+        0x87 => ("audio", "eac3"),
+        0x82 | 0x85 | 0x8A => ("audio", "dts"),
+        0x83 => ("audio", "truehd"),
+        0x90 => ("subtitle", "hdmv_pgs_subtitle"),
+        0x15 => ("data", "timed_id3"),
+        0x06 => {
+            if desc_ac3 { ("audio", "ac3") }
+            else if desc_eac3 { ("audio", "eac3") }
+            else if reg == "Opus" { ("audio", "opus") }
+            else if reg == "AC-3" { ("audio", "ac3") }
+            else if reg == "EAC3" { ("audio", "eac3") }
+            else { ("data", "") }
+        }
+        _ => {
+            match reg {
+                "HEVC" => ("video", "hevc"),
+                "AC-3" => ("audio", "ac3"),
+                "EAC3" => ("audio", "eac3"),
+                "VC-1" => ("video", "vc1"),
+                _ => ("data", ""),
+            }
+        }
+    }
+}
+
+/// The NAL units of an Annex B buffer: (type, raw start, raw end), where a NAL runs to the next 00 00 01.
+priv fn annexb_nals(b: [u8], hevc: bool) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let n = b.len()
+    let start: u64 = std.u64.MAX
+    let i: u64 = 0
+    while i + 2 < n {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+            if start != std.u64.MAX { out.push((nal_type(b, start, hevc), start, i)) }
+            start = i + 3
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    if start != std.u64.MAX && start < n { out.push((nal_type(b, start, hevc), start, n)) }
+    out
+}
+
+priv fn nal_type(b: [u8], at: u64, hevc: bool) -> u64 {
+    if hevc { (u8at(b, at) >> 1) & 0x3F } else { u8at(b, at) & 0x1F }
+}
+
+/// Key frame test for one access unit.
+priv fn au_is_key(b: [u8], codec: str) -> bool {
+    if codec == "h264" || codec == "hevc" {
+        let hevc = codec == "hevc"
+        for nal in annexb_nals(b, hevc) {
+            if hevc {
+                if nal.0 >= 16 && nal.0 <= 21 { return true }
+            } else {
+                if nal.0 == 5 { return true }
+                if nal.0 == 6 && u8at(b, nal.1 + 1) == 6 { return true }
+            }
+        }
+        return false
+    }
+    if codec == "mpeg2video" || codec == "mpeg1video" {
+        let at = find_bytes(b, 0, "\x00\x00\x01\x00")
+        if at < b.len() { return ((u8at(b, at + 5) >> 3) & 7) == 1 }
+        return false
+    }
+    true
+}
+
+/// Extradata size as ffmpeg's extract_extradata gives it: a 4-byte start code per parameter set.
+priv fn ps_extradata(b: [u8], hevc: bool) -> u64 {
+    let n: u64 = 0
+    for nal in annexb_nals(b, hevc) {
+        let ps = if hevc { nal.0 >= 32 && nal.0 <= 34 } else { nal.0 == 7 || nal.0 == 8 }
+        if ps { n += 4 + nal.2 - nal.1 }
+    }
+    n
+}
+
+/// ADTS header: fills the stream once; returns (frame length, samples).
+priv fn adts_header(b: [u8], at: u64, mut st: Stream, fill: bool) -> (u64, u64) {
+    if u8at(b, at) != 0xFF || (u8at(b, at + 1) & 0xF6) != 0xF0 { return (0, 0) }
+    let prof = (u8at(b, at + 2) >> 6) + 1
+    let sri = (u8at(b, at + 2) >> 2) & 15
+    let ch = ((u8at(b, at + 2) & 1) << 2) | (u8at(b, at + 3) >> 6)
+    let len = ((u8at(b, at + 3) & 3) << 11) | (u8at(b, at + 4) << 3) | (u8at(b, at + 5) >> 5)
+    let rdb = u8at(b, at + 6) & 3
+    if len < 7 { return (0, 0) }
+    if fill {
+        st.profile = aac_profile_name(prof)
+        st.sample_rate = aac_rate(sri)
+        let l = aac_layout(ch)
+        st.channels = l.0
+        st.channel_layout = l.1
+        st.sample_fmt = "fltp"
+        st.mime = "mp4a.40.$prof"
+    }
+    (len, (rdb + 1) * 1024)
+}
+
+/// av_add_stable for a 1/90000 time base and an increment of m/d seconds·90000.
+pub fn add_stable(ts: i64, m: i64, d: i64) -> i64 {
+    if m % d == 0 { return ts + m / d }
+    let old = rescale(ts, d, m)
+    let old_ts = rescale(old, m, d)
+    rescale(old + 1, m, d) + (ts - old_ts)
+}
+
+pub struct TsState {
+    psize: u64 = 188
+    off: u64 = 0
+    ts_id: u64 = 0
+    pmts: Vec<(u64, u64)> = []
+    pids: Vec<TsPid> = []
+    full: bool = false
+    size: u64 = 0
+    read_size: u64 = 0
+}
+
+priv fn pid_index(s: TsState, pid: u64) -> u64 {
+    for i in 0..s.pids.len() {
+        if s.pids[i].pid == pid { return i }
+    }
+    std.u64.MAX
+}
+
+priv fn parse_pat(d: [u8], a: u64, e: u64, mut s: TsState) {
+    if u8at(d, a) != 0 { return }
+    let len = be16(d, a + 1) & 0xFFF
+    s.ts_id = be16(d, a + 3)
+    let end = std.num.min(a + 3 + len, e) - 4
+    let p = a + 8
+    while p + 4 <= end {
+        let prog = be16(d, p)
+        let pid = be16(d, p + 2) & 0x1FFF
+        if prog != 0 {
+            let known = false
+            for x in s.pmts { if x.1 == pid { known = true } }
+            if !known { s.pmts.push((prog, pid)) }
+        }
+        p += 4
+    }
+}
+
+priv fn parse_pmt(d: [u8], a: u64, e: u64, pmt_pid: u64, mut s: TsState, mut md: Media) {
+    if u8at(d, a) != 2 { return }
+    let len = be16(d, a + 1) & 0xFFF
+    let prog = be16(d, a + 3)
+    for pg in md.programs { if pg.id == prog { return } }
+    let end = std.num.min(a + 3 + len, e) - 4
+    let pg = Program { id: prog, pmt_pid }
+    pg.pcr_pid = be16(d, a + 8) & 0x1FFF
+    let pil = be16(d, a + 10) & 0xFFF
+    let p = a + 12 + pil
+    while p + 5 <= end {
+        let stype = u8at(d, p)
+        let pid = be16(d, p + 1) & 0x1FFF
+        let il = be16(d, p + 3) & 0xFFF
+        let reg = ""
+        let reg_tag: u64 = 0
+        let lang = ""
+        let has_ac3 = false
+        let has_eac3 = false
+        let q = p + 5
+        while q + 2 <= p + 5 + il {
+            let tag = u8at(d, q)
+            let dl = u8at(d, q + 1)
+            if tag == 0x05 && dl >= 4 {
+                reg = text_of(d, q + 2, q + 6)
+                reg_tag = le32(d, q + 2)
+            }
+            if tag == 0x0A && dl >= 3 { lang = text_of(d, q + 2, q + 5) }
+            if tag == 0x6A { has_ac3 = true }
+            if tag == 0x7A { has_eac3 = true }
+            q += 2 + dl
+        }
+        if pid_index(s, pid) == std.u64.MAX {
+            let c = ts_codec(stype, reg, has_ac3, has_eac3)
+            let st = Stream { index: md.streams.len(), codec_type: c.0.clone(), codec_name: c.1.clone() }
+            st.codec_tag = if reg_tag != 0 { reg_tag } else { stype }
+            if st.codec_name == "ac3" { st.mime = "ac-3" }
+            if st.codec_name == "eac3" { st.mime = "ec-3" }
+            st.id = hex(pid, 1)
+            st.time_base = rat(1, 90000)
+            st.has_ts = true
+            st.ts_id = s.ts_id
+            st.ts_packetsize = s.psize
+            if !lang.is_empty() { set_tag(mut st.tags, "language", lang) }
+            if st.codec_name == "h264" {
+                st.is_avc = "false"
+                st.nal_length_size = "0"
+            }
+            pg.streams.push(st.index)
+            s.pids.push(TsPid { pid, stream: st.index, stream_type: stype, codec: c.1 })
+            md.streams.push(st)
+        }
+        p += 5 + il
+    }
+    md.programs.push(pg)
+}
+
+priv fn parse_sdt(d: [u8], a: u64, e: u64, mut md: Media) {
+    if u8at(d, a) != 0x42 { return }
+    let len = be16(d, a + 1) & 0xFFF
+    let end = std.num.min(a + 3 + len, e) - 4
+    let p = a + 11
+    while p + 5 <= end {
+        let sid = be16(d, p)
+        let dl = be16(d, p + 3) & 0xFFF
+        let q = p + 5
+        while q + 2 <= p + 5 + dl {
+            let tag = u8at(d, q)
+            let n = u8at(d, q + 1)
+            if tag == 0x48 {
+                let pl = u8at(d, q + 3)
+                let provider = dvb_text(d, q + 4, q + 4 + pl)
+                let nl = u8at(d, q + 4 + pl)
+                let name = dvb_text(d, q + 5 + pl, q + 5 + pl + nl)
+                for k in 0..md.programs.len() {
+                    if md.programs[k].id == sid {
+                        if !name.is_empty() { set_tag(mut md.programs[k].tags, "service_name", name) }
+                        if !provider.is_empty() { set_tag(mut md.programs[k].tags, "service_provider", provider) }
+                    }
+                }
+            }
+            q += 2 + n
+        }
+        p += 5 + dl
+    }
+}
+
+/// DVB text: a leading byte below 0x20 names the character set.
+priv fn dvb_text(d: [u8], a: u64, b: u64) -> str {
+    if a >= b { return "" }
+    let c = u8at(d, a)
+    if c >= 0x20 { return latin1_text(d, a, b) }
+    if c == 0x15 { return text_of(d, a + 1, b) }
+    if c == 0x10 { return latin1_text(d, a + 3, b) }
+    latin1_text(d, a + 1, b)
+}
+
+/// Emits a complete PES: video goes through a one-access-unit delay, audio is split in frames.
+priv fn ts_pes_done(i: u64, mut s: TsState, mut md: Media) {
+    let b = std.bytes.Bytes.into_vec(std.mem.replace(mut s.pids[i].buf, std.bytes.Bytes.new()))
+    let want = s.pids[i].pes_len
+    if want > 0 && b.len() > want + 6 { b.truncate(want + 6) }
+    s.pids[i].active = false
+    if b.len() < 9 || b[0] != 0 || b[1] != 0 || b[2] != 1 { return }
+    let sid = b[3].to_u64()
+    let flags = b[7].to_u64() >> 6
+    let hl = b[8].to_u64()
+    let has_pts = flags >= 2
+    let pts: i64 = if has_pts { pts33(b, 9) } else { 0 }
+    let dts: i64 = if flags == 3 { pts33(b, 14) } else { pts }
+    let es0 = 9 + hl
+    if es0 > b.len() { return }
+    let pos = s.pids[i].pos
+    let si = s.pids[i].stream
+    let codec = s.pids[i].codec.clone()
+    if has_pts { s.pids[i].last_pes_pts.push((pos, pts)) }
+    let es = b[es0..].to_vec()
+    if md.streams[si].codec_name.is_empty() && !s.pids[i].got_info && es.len() > 4 {
+        // Unknown private stream: ffmpeg probes the payload.
+        let probed = if u8at(es, 0) == 0xFF && (u8at(es, 1) & 0xF6) == 0xF0 { "aac" } else if be16(es, 0) == 0x0B77 { "ac3" } else if mpa_header(es, 0).size > 0 { "mp3" } else { "" }
+        if !probed.is_empty() {
+            md.streams[si].codec_name = probed.clone()
+            md.streams[si].codec_type = "audio"
+            if probed == "ac3" { md.streams[si].mime = "ac-3" }
+            s.pids[i].codec = probed.clone()
+        }
+    }
+    let codec = s.pids[i].codec.clone()
+    if md.streams[si].codec_type == "video" {
+        let key = au_is_key(es, codec)
+        if !s.pids[i].got_info && key {
+            if codec == "h264" {
+                let ok = h264_annexb(es, 0, es.len(), mut md.streams[si])
+                if ok {
+                    md.streams[si].extradata_size = ps_extradata(es, false)
+                    md.streams[si].is_avc = "false"
+                    md.streams[si].nal_length_size = "0"
+                    s.pids[i].got_info = true
+                }
+            } else if codec == "hevc" {
+                let ok = hevc_annexb(es, 0, es.len(), mut md.streams[si])
+                if ok {
+                    md.streams[si].extradata_size = ps_extradata(es, true)
+                    s.pids[i].got_info = true
+                }
+            } else {
+                s.pids[i].got_info = true
+            }
+        }
+        let pk = Packet { stream: si, pts, has_pts, dts, has_dts: has_pts, size: es.len(), pos, key, sid }
+        if s.pids[i].has_held {
+            s.read_size += s.pids[i].held.size
+            if s.full { md.packets.push(s.pids[i].held) }
+        }
+        s.pids[i].held = pk
+        s.pids[i].has_held = true
+        return
+    }
+    if md.streams[si].codec_type == "audio" && (codec == "aac" || codec == "mp3" || codec == "ac3" || codec == "eac3") {
+        let at: u64 = 0
+        let k: u64 = 0
+        let cur = pts
+        // ffmpeg's find_stream_info stops parsing after 5 000 000 bytes of packets.
+        let counting = s.read_size < 5000000
+        loop (guard: u64 = 0) {
+            if at + 7 > es.len() || guard > 100000 { break }
+            let len: u64 = 0
+            let samples: u64 = 0
+            let rate: u64 = 0
+            if codec == "aac" {
+                let fill = !s.pids[i].got_info
+                let h = adts_header(es, at, mut md.streams[si], fill)
+                len = h.0
+                samples = h.1
+                rate = md.streams[si].sample_rate
+                if len > 0 && counting {
+                    s.pids[i].got_info = true
+                    let br = (std.num.min(len, es.len() - at) * 8 * rate / samples).to_i64()
+                    s.pids[i].frames += 1
+                    s.pids[i].bit_rate += (br - s.pids[i].bit_rate) / s.pids[i].frames.to_i64()
+                }
+            } else if codec == "mp3" {
+                let h = mpa_header(es, at)
+                len = h.size
+                samples = h.samples
+                rate = h.rate
+                if len > 0 && !s.pids[i].got_info {
+                    md.streams[si].codec_name = if h.layer == 3 { "mp3" } else if h.layer == 2 { "mp2" } else { "mp1" }
+                    md.streams[si].sample_rate = h.rate
+                    md.streams[si].channels = h.channels
+                    md.streams[si].channel_layout = if h.channels == 1 { "mono" } else { "stereo" }
+                    md.streams[si].sample_fmt = if h.layer == 3 { "fltp" } else { "s16p" }
+                    md.streams[si].bit_rate = h.bitrate
+                    s.pids[i].got_info = true
+                }
+            } else {
+                let fill = !s.pids[i].got_info
+                let tmp = Stream {}
+                len = ac3_frame(es, at, mut tmp)
+                samples = 1536
+                rate = tmp.sample_rate
+                if len > 0 && fill {
+                    md.streams[si].sample_rate = tmp.sample_rate
+                    md.streams[si].channels = tmp.channels
+                    md.streams[si].channel_layout = tmp.channel_layout
+                    md.streams[si].bit_rate = tmp.bit_rate
+                    md.streams[si].sample_fmt = "fltp"
+                    md.streams[si].profile = tmp.profile
+                    s.pids[i].got_info = true
+                }
+            }
+            if len == 0 || rate == 0 { break }
+            let size = std.num.min(len, es.len() - at)
+            s.read_size += size
+            if s.full {
+                // ffmpeg steps frame by frame with av_add_stable.
+                if k > 0 { cur = if codec == "aac" { add_stable(cur, (samples * 90000).to_i64(), rate.to_i64()) } else { cur + (samples * 90000 / rate).to_i64() } }
+                let dur = (samples * 90000 / rate).to_i64()
+                let pk = Packet { stream: si, pts: cur, has_pts, dts: cur, has_dts: has_pts, duration: dur, size, pos, has_pos: k == 0, key: true, sid }
+                if codec == "ac3" || codec == "eac3" {
+                    // The AC-3 parser needs the next header before it gives a frame.
+                    if s.pids[i].has_held { md.packets.push(s.pids[i].held) }
+                    s.pids[i].held = pk
+                    s.pids[i].has_held = true
+                } else {
+                    md.packets.push(pk)
+                }
+            }
+            at += len
+            k += 1
+            continue(guard + 1)
+        }
+        return
+    }
+    s.read_size += es.len()
+    if s.full {
+        md.packets.push(Packet { stream: si, pts, has_pts, dts, has_dts: has_pts, size: es.len(), pos, key: true, sid })
+    }
+}
+
+pub fn probe_ts(d: [u8], full: bool, mut md: Media) {
+    let lay = ts_layout(d)
+    let s = TsState { psize: lay.0, off: lay.1, full, size: d.len() }
+    md.format.format_name = "mpegts"
+    md.format.format_long = "MPEG-TS (MPEG-2 Transport Stream)"
+    let at: u64 = 0
+    while at + s.off + 188 <= d.len() {
+        let p = at + s.off
+        if u8at(d, p) != 0x47 {
+            // Resync.
+            let next = find_bytes(d, p + 1, "\x47")
+            if next >= d.len() { break }
+            at = next - s.off
+            continue
+        }
+        let pusi = u8at(d, p + 1) & 0x40 != 0
+        let pid = be16(d, p + 1) & 0x1FFF
+        let afc = (u8at(d, p + 3) >> 4) & 3
+        let pl = if afc & 2 != 0 { p + 5 + u8at(d, p + 4) } else { p + 4 }
+        let e = p + 188
+        if afc & 1 != 0 && pl < e {
+            if pid == 0 && pusi {
+                parse_pat(d, pl + 1 + u8at(d, pl), e, mut s)
+            } else if pid == 0x11 && pusi {
+                parse_sdt(d, pl + 1 + u8at(d, pl), e, mut md)
+            } else {
+                let pm = loop (k: u64 = 0) {
+                    if k >= s.pmts.len() { break std.u64.MAX }
+                    if s.pmts[k].1 == pid { break k }
+                    continue(k + 1)
+                }
+                if pm != std.u64.MAX && pusi {
+                    parse_pmt(d, pl + 1 + u8at(d, pl), e, pid, mut s, mut md)
+                } else {
+                    let i = pid_index(s, pid)
+                    if i != std.u64.MAX {
+                        if pusi {
+                            if s.pids[i].active { ts_pes_done(i, mut s, mut md) }
+                            s.pids[i].active = true
+                            s.pids[i].pos = at
+                            s.pids[i].pes_len = be16(d, pl + 4)
+                        }
+                        if s.pids[i].active {
+                            s.pids[i].buf.push_bytes(d[pl..e])
+                            let want = s.pids[i].pes_len
+                            if want > 0 && s.pids[i].buf.len() >= want + 6 {
+                                ts_pes_done(i, mut s, mut md)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        at += s.psize
+    }
+    // End of file: pending PES in PID order, then held access units in stream order.
+    let order: Vec<u64> = []
+    for i in 0..s.pids.len() { order.push(i) }
+    order.sort_by { a, b => s.pids[a].pid.cmp(s.pids[b].pid) }
+    for i in order {
+        if s.pids[i].active && s.pids[i].buf.len() > 0 { ts_pes_done(i, mut s, mut md) }
+    }
+    for si in 0..md.streams.len() {
+        for i in 0..s.pids.len() {
+            if s.pids[i].stream == si && s.pids[i].has_held && s.full {
+                md.packets.push(s.pids[i].held)
+                s.pids[i].has_held = false
+            }
+        }
+    }
+    ts_finish(mut s, mut md)
+}
+
+/// Stream timing as ffmpeg estimates it from the PES time stamps.
+priv fn ts_finish(mut s: TsState, mut md: Media) {
+    let min_start: i64 = std.i64.MAX
+    let max_end: i64 = std.i64.MIN
+    for i in 0..s.pids.len() {
+        let si = s.pids[i].stream
+        let st = md.streams[si].clone()
+        if st.codec_type == "video" && st.r_frame_rate.num > 0 {
+            st.avg_frame_rate = st.r_frame_rate
+        }
+        if st.codec_name == "aac" && s.pids[i].frames > 0 { st.bit_rate = s.pids[i].bit_rate.to_u64() }
+        st.codec_long = codec_long_name(st.codec_name)
+        if st.codec_name == "h264" { st.bits_per_raw_sample = std.num.max(st.bits_per_raw_sample, 8) }
+        // Frame duration in 1/90000.
+        let fdur: i64 = if st.codec_type == "video" && st.r_frame_rate.num > 0 {
+            (90000 * st.r_frame_rate.den / st.r_frame_rate.num)
+        } else if st.codec_type == "audio" && st.sample_rate > 0 {
+            let fs: u64 = if st.codec_name == "aac" { 1024 } else if st.codec_name == "ac3" || st.codec_name == "eac3" { 1536 } else if st.codec_name == "mp3" { if st.sample_rate >= 32000 { 1152 } else { 576 } } else if st.codec_name == "mp2" { 1152 } else { 0 }
+            (fs * 90000 / st.sample_rate).to_i64()
+        } else { 0 }
+        let list = s.pids[i].last_pes_pts.clone()
+        if list.len() > 0 {
+            let start = list[0].1
+            st.start_pts = start
+            st.has_start = true
+            if start < min_start { min_start = start }
+            // ffmpeg reads the last 250 KB (more if no time stamp is there).
+            let window: u64 = 250000
+            let best: i64 = std.i64.MIN
+            loop (r: u64 = 0) {
+                let from = if s.size > window << r { s.size - (window << r) } else { 0 }
+                for x in list { if x.0 >= from && x.1 + fdur > best { best = x.1 + fdur } }
+                if best != std.i64.MIN || from == 0 || r >= 6 { break }
+                continue(r + 1)
+            }
+            if best != std.i64.MIN && best > start {
+                st.duration_ts = best - start
+                st.has_duration = true
+                if best > max_end { max_end = best }
+            }
+        }
+        md.streams[si] = st
+    }
+    for k in 0..md.packets.len() {
+        let si = md.packets[k].stream
+        if md.streams[si].codec_type == "video" && md.streams[si].r_frame_rate.num > 0 {
+            md.packets[k].duration = 90000 * md.streams[si].r_frame_rate.den / md.streams[si].r_frame_rate.num
+        }
+    }
+    if min_start != std.i64.MAX {
+        md.format.start_us = rescale(min_start, 1000000, 90000)
+        md.format.has_start = true
+        if max_end > min_start {
+            md.format.duration_us = rescale(max_end - min_start, 1000000, 90000)
+            md.format.has_duration = true
+        }
+    }
+}
+
+test "add_stable steps like ffmpeg" {
+    // AAC at 44.1 kHz in 1/90000: steps of 2089.795...
+    let a = add_stable(131110, 1024 * 90000, 44100)
+    assert a == 133200
+    let b = add_stable(158278, 1024 * 90000, 44100)
+    assert b == 160368
+    assert add_stable(100, 3600, 1) == 3700
+}
+
+test "ts layout" {
+    let d: Vec<u8> = []
+    for _ in 0..4 {
+        d.push(0x47)
+        for _ in 1..188 { d.push(0) }
+    }
+    assert ts_layout(d).0 == 188
+    assert !is_ts([0u8, 1, 2])
+}

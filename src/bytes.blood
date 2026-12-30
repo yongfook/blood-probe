@@ -1,0 +1,250 @@
+/// Bounds-safe byte readers and an Exp-Golomb bit reader. Every read past the end gives 0,
+/// so a damaged file can never trap the program.
+namespace blood_probe
+
+pub fn u8at(d: [u8], at: u64) -> u64 {
+    if at < d.len() { d[at].to_u64() } else { 0 }
+}
+
+pub fn be16(d: [u8], at: u64) -> u64 { (u8at(d, at) << 8) | u8at(d, at + 1) }
+
+pub fn be24(d: [u8], at: u64) -> u64 { (be16(d, at) << 8) | u8at(d, at + 2) }
+
+pub fn be32(d: [u8], at: u64) -> u64 { (be16(d, at) << 16) | be16(d, at + 2) }
+
+pub fn be64(d: [u8], at: u64) -> u64 { (be32(d, at) << 32) | be32(d, at + 4) }
+
+pub fn le16(d: [u8], at: u64) -> u64 { u8at(d, at) | (u8at(d, at + 1) << 8) }
+
+pub fn le24(d: [u8], at: u64) -> u64 { le16(d, at) | (u8at(d, at + 2) << 16) }
+
+pub fn le32(d: [u8], at: u64) -> u64 { le16(d, at) | (le16(d, at + 2) << 16) }
+
+pub fn le64(d: [u8], at: u64) -> u64 { le32(d, at) | (le32(d, at + 4) << 32) }
+
+/// A big-endian signed 32-bit value.
+pub fn be32s(d: [u8], at: u64) -> i64 { be32(d, at).to_u32().to_i32().to_i64() }
+
+/// A big-endian signed 16-bit value.
+pub fn be16s(d: [u8], at: u64) -> i64 { be16(d, at).to_u16().to_i16().to_i64() }
+
+/// A big-endian signed 64-bit value.
+pub fn be64s(d: [u8], at: u64) -> i64 { be64(d, at).to_i64() }
+
+/// Clamps an offset to the data length.
+pub fn lim(d: [u8], at: u64) -> u64 {
+    if at < d.len() { at } else { d.len() }
+}
+
+/// A copy of `d[a..b]`, clamped to the data.
+pub fn copy_range(d: [u8], a: u64, b: u64) -> Vec<u8> {
+    let s = lim(d, a)
+    let e = lim(d, b)
+    if e <= s { [] } else { d[s..e].to_vec() }
+}
+
+/// True when the four bytes at `at` equal `tag`.
+pub fn tag_at(d: [u8], at: u64, tag: str) -> bool {
+    if at + 4 > d.len() || tag.len() != 4 {
+        false
+    } else {
+        d[at] == tag.byte(0) && d[at + 1] == tag.byte(1) && d[at + 2] == tag.byte(2) && d[at + 3] == tag.byte(3)
+    }
+}
+
+/// True when the bytes at `at` start with `s`.
+pub fn starts_at(d: [u8], at: u64, s: str) -> bool {
+    if at + s.len() > d.len() {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= s.len() { break true }
+            if d[at + i] != s.byte(i) { break false }
+            continue(i + 1)
+        }
+    }
+}
+
+/// The four bytes at `at` as text (a fourcc), or "" when they are not printable.
+pub fn fourcc_str(d: [u8], at: u64) -> str {
+    let s = ""
+    for i in 0..4 {
+        let c = u8at(d, at + i)
+        if c < 32 || c > 126 { return "" }
+    }
+    std.text.from_utf8_lossy(d[lim(d, at)..lim(d, at + 4)])
+}
+
+/// The text of `d[a..b]`, cut at the first NUL byte, with invalid UTF-8 replaced.
+pub fn text_of(d: [u8], a: u64, b: u64) -> str {
+    let s = lim(d, a)
+    let e0 = lim(d, b)
+    if e0 <= s { return "" }
+    let e = loop (i: u64 = s) {
+        if i >= e0 { break e0 }
+        if d[i] == 0 { break i }
+        continue(i + 1)
+    }
+    std.text.from_utf8_lossy(d[s..e])
+}
+
+/// Text from UTF-16 bytes (big-endian when `be`), BMP and surrogate pairs.
+pub fn utf16_text(d: [u8], a: u64, b: u64, be: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = a) {
+        if i + 1 >= b || i + 1 >= d.len() { break }
+        let u = if be { be16(d, i) } else { le16(d, i) }
+        if u == 0 { break }
+        let step: u64 = 2
+        let cp = if u >= 0xD800 && u < 0xDC00 && i + 3 < b {
+            let lo = if be { be16(d, i + 2) } else { le16(d, i + 2) }
+            step = 4
+            0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+        } else {
+            u
+        }
+        push_utf8(mut out, cp)
+        continue(i + step)
+    }
+    out.to_str() ?? ""
+}
+
+/// Appends one code point as UTF-8.
+pub fn push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Text from Latin-1 (ISO-8859-1) bytes.
+pub fn latin1_text(d: [u8], a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in lim(d, a)..lim(d, b) {
+        if d[i] == 0 { break }
+        push_utf8(mut out, d[i].to_u64())
+    }
+    out.to_str() ?? ""
+}
+
+/// Finds `pat` in `d` from `from`, or returns `d.len()`.
+pub fn find_bytes(d: [u8], from: u64, pat: str) -> u64 {
+    let n = pat.len()
+    if n == 0 || d.len() < n { return d.len() }
+    let first = pat.byte(0)
+    loop (i: u64 = from) {
+        if i + n > d.len() { break d.len() }
+        if d[i] == first && starts_at(d, i, pat) { break i }
+        continue(i + 1)
+    }
+}
+
+/// Removes H.264/HEVC emulation prevention bytes (00 00 03 -> 00 00).
+pub fn unescape_rbsp(d: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(lim(d, b) - lim(d, a))
+    let zeros: u64 = 0
+    for i in lim(d, a)..lim(d, b) {
+        let c = d[i]
+        if zeros >= 2 && c == 3 {
+            zeros = 0
+        } else {
+            out.push(c)
+            if c == 0 { zeros += 1 } else { zeros = 0 }
+        }
+    }
+    out
+}
+
+/// Reads bits most-significant first. Reads past the end give zero bits.
+pub struct Bits {
+    data: Vec<u8>
+    pos: u64 = 0
+}
+
+pub fn Bits.of(move data: Vec<u8>) -> Bits { Bits { data } }
+
+pub fn Bits.left(b: Bits) -> u64 {
+    let total = b.data.len() * 8
+    if b.pos >= total { 0 } else { total - b.pos }
+}
+
+pub fn Bits.u(mut b: Bits, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let byte = b.pos >> 3
+        let bit = if byte < b.data.len() {
+            (b.data[byte].to_u64() >> (7 - (b.pos & 7))) & 1
+        } else {
+            0
+        }
+        v = (v << 1) | bit
+        b.pos += 1
+    }
+    v
+}
+
+pub fn Bits.flag(mut b: Bits) -> bool { b.u(1) == 1 }
+
+pub fn Bits.skip(mut b: Bits, n: u64) { b.pos += n }
+
+/// Unsigned Exp-Golomb.
+pub fn Bits.ue(mut b: Bits) -> u64 {
+    let lz = loop (z: u64 = 0) {
+        if z >= 32 || b.left() == 0 { break 32 }
+        if b.u(1) == 1 { break z }
+        continue(z + 1)
+    }
+    if lz >= 32 { 0 } else { ((1u64 << lz) - 1) + b.u(lz) }
+}
+
+/// Signed Exp-Golomb.
+pub fn Bits.se(mut b: Bits) -> i64 {
+    let k = b.ue()
+    if k & 1 == 1 { ((k + 1) / 2).to_i64() } else { -((k / 2).to_i64()) }
+}
+
+/// Little-endian variable-length unsigned (AV1 leb128) from bytes.
+pub fn leb128(d: [u8], at: u64) -> (u64, u64) {
+    loop (i: u64 = 0, v: u64 = 0) {
+        if i >= 8 { break (v, i) }
+        let c = u8at(d, at + i)
+        let nv = v | ((c & 0x7F) << (7 * i))
+        if c & 0x80 == 0 { break (nv, i + 1) }
+        continue(i + 1, nv)
+    }
+}
+
+test "byte readers" {
+    let d: Vec<u8> = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+    assert be16(d, 0) == 0x0102
+    assert be32(d, 0) == 0x01020304
+    assert le32(d, 0) == 0x04030201
+    assert be64(d, 0) == 0x0102030405060708
+    assert be32(d, 6) == 0x07080000
+    assert u8at(d, 99) == 0
+}
+
+test "exp golomb" {
+    let b = Bits.of(b"\xA6\x42\x80")
+    assert b.ue() == 0
+    assert b.ue() == 1
+    assert b.ue() == 2
+    assert b.ue() == 3
+}
+
+test "rbsp unescape" {
+    let v = unescape_rbsp(b"\x00\x00\x03\x01\x05", 0, 5)
+    assert v.len() == 4
+    assert v[2] == 1
+}

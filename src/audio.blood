@@ -1,0 +1,232 @@
+/// Audio headers: AC-3, E-AC-3, FLAC STREAMINFO, Opus, Vorbis and MPEG audio frames.
+namespace blood_probe
+
+pub fn ac3_bitrate(code: u64) -> u64 {
+    match code {
+        0 => 32, 1 => 40, 2 => 48, 3 => 56, 4 => 64, 5 => 80, 6 => 96, 7 => 112, 8 => 128, 9 => 160,
+        10 => 192, 11 => 224, 12 => 256, 13 => 320, 14 => 384, 15 => 448, 16 => 512, 17 => 576, 18 => 640,
+        _ => 0,
+    }
+}
+
+/// Channels and layout name for an AC-3 audio coding mode.
+pub fn ac3_layout(acmod: u64, lfe: bool) -> (u64, str) {
+    let base = match acmod {
+        0 => (2u64, "stereo"),
+        1 => (1u64, "mono"),
+        2 => (2u64, "stereo"),
+        3 => (3u64, "3.0"),
+        4 => (3u64, "3.0(back)"),
+        5 => (4u64, "4.0"),
+        6 => (4u64, "quad(side)"),
+        _ => (5u64, "5.0(side)"),
+    }
+    if !lfe { return base }
+    let name = match acmod {
+        2 | 0 => "2.1",
+        3 => "3.1",
+        5 => "4.1",
+        7 => "5.1(side)",
+        _ => "",
+    }
+    (base.0 + 1, name)
+}
+
+priv fn ac3_common(mut st: Stream, rate_code: u64, acmod: u64, lfe: bool) {
+    st.sample_rate = match rate_code { 0 => 48000, 1 => 44100, 2 => 32000, _ => 0 }
+    let l = ac3_layout(acmod, lfe)
+    st.channels = l.0
+    st.channel_layout = l.1
+    st.sample_fmt = "fltp"
+}
+
+/// Reads the dac3 box payload.
+pub fn ac3_dac3(d: [u8], a: u64, mut st: Stream) {
+    st.codec_name = "ac3"
+    let b = Bits.of(copy_range(d, a, a + 3))
+    let fscod = b.u(2)
+    b.skip(5)
+    b.skip(3)
+    let acmod = b.u(3)
+    let lfe = b.flag()
+    let brc = b.u(5)
+    ac3_common(mut st, fscod, acmod, lfe)
+    st.bit_rate = ac3_bitrate(brc) * 1000
+}
+
+/// Reads the dec3 box payload.
+pub fn eac3_dec3(d: [u8], a: u64, mut st: Stream) {
+    st.codec_name = "eac3"
+    let b = Bits.of(copy_range(d, a, a + 8))
+    let rate = b.u(13)
+    b.skip(3)
+    let fscod = b.u(2)
+    b.skip(5)
+    b.skip(1)
+    b.skip(1)
+    b.skip(3)
+    let acmod = b.u(3)
+    let lfe = b.flag()
+    ac3_common(mut st, fscod, acmod, lfe)
+    st.bit_rate = rate * 1000
+}
+
+/// Reads an AC-3 or E-AC-3 sync frame at `at`. Returns the frame size in bytes (0 if none).
+pub fn ac3_frame(d: [u8], at: u64, mut st: Stream) -> u64 {
+    if be16(d, at) != 0x0B77 { return 0 }
+    let bsid = u8at(d, at + 5) >> 3
+    if bsid > 10 {
+        // E-AC-3
+        st.codec_name = "eac3"
+        let b = Bits.of(copy_range(d, at + 2, at + 8))
+        b.skip(2)
+        b.skip(3)
+        let fsize = (b.u(11) + 1) * 2
+        let fscod = b.u(2)
+        let blocks: u64 = 6
+        if fscod == 3 {
+            b.skip(2)
+        } else {
+            let nb = b.u(2)
+            blocks = match nb { 0 => 1, 1 => 2, 2 => 3, _ => 6 }
+        }
+        let acmod = b.u(3)
+        let lfe = b.flag()
+        ac3_common(mut st, if fscod == 3 { 2 } else { fscod }, acmod, lfe)
+        if st.sample_rate > 0 { st.bit_rate = fsize * 8 * st.sample_rate / (blocks * 256) }
+        return fsize
+    }
+    st.codec_name = "ac3"
+    let b = Bits.of(copy_range(d, at + 4, at + 8))
+    let fscod = b.u(2)
+    let frm = b.u(6)
+    b.skip(5)
+    b.skip(3)
+    let acmod = b.u(3)
+    if (acmod & 1) != 0 && acmod != 1 { b.skip(2) }
+    if (acmod & 4) != 0 { b.skip(2) }
+    if acmod == 2 { b.skip(2) }
+    let lfe = b.flag()
+    ac3_common(mut st, fscod, acmod, lfe)
+    let kbps = ac3_bitrate(frm >> 1)
+    st.bit_rate = kbps * 1000
+    let words = if fscod == 0 { kbps * 2 } else if fscod == 1 { (kbps * 320 / 147) + (frm & 1) } else { kbps * 3 }
+    words * 2
+}
+
+/// Reads a FLAC STREAMINFO block body at `p`.
+pub fn flac_streaminfo(d: [u8], p: u64, mut st: Stream) {
+    st.codec_name = "flac"
+    let b = Bits.of(copy_range(d, p + 10, p + 18))
+    let rate = b.u(20)
+    let ch = b.u(3) + 1
+    let bps = b.u(5) + 1
+    let total = b.u(36)
+    st.sample_rate = rate
+    st.channels = ch
+    st.channel_layout = flac_layout(ch)
+    st.bits_per_raw_sample = bps
+    st.sample_fmt = if bps <= 16 { "s16" } else { "s32" }
+    st.nb_frames = total
+}
+
+pub fn flac_layout(ch: u64) -> str {
+    match ch {
+        1 => "mono",
+        2 => "stereo",
+        3 => "3.0",
+        4 => "quad",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1",
+        8 => "7.1",
+        _ => "",
+    }
+}
+
+/// Reads an OpusHead packet at `p`.
+pub fn opus_head(d: [u8], p: u64, len: u64, mut st: Stream) {
+    st.codec_name = "opus"
+    st.sample_fmt = "fltp"
+    st.mime = "opus"
+    st.channels = u8at(d, p + 9)
+    st.initial_padding = le16(d, p + 10)
+    st.sample_rate = 48000
+    st.channel_layout = layout_name(st.channels)
+    st.extradata_size = len
+}
+
+/// Reads a Vorbis identification header packet at `p`.
+pub fn vorbis_id(d: [u8], p: u64, mut st: Stream) {
+    st.codec_name = "vorbis"
+    st.sample_fmt = "fltp"
+    st.channels = u8at(d, p + 11)
+    st.sample_rate = le32(d, p + 12)
+    let nominal = le32(d, p + 20)
+    if nominal > 0 && nominal < 0x80000000 { st.bit_rate = nominal }
+    st.channel_layout = layout_name(st.channels)
+}
+
+pub fn mp3_defaults(mut st: Stream) {
+    st.sample_fmt = "fltp"
+}
+
+/// An MPEG audio frame header: (frame bytes, samples per frame, sample rate, channels, bit rate, layer).
+pub struct MpaHeader {
+    size: u64 = 0
+    samples: u64 = 0
+    rate: u64 = 0
+    channels: u64 = 0
+    bitrate: u64 = 0
+    layer: u64 = 0
+    version: u64 = 0
+}
+
+priv fn mpa_bitrate(v1: bool, layer: u64, idx: u64) -> u64 {
+    let t = if v1 {
+        if layer == 1 { "0,32,64,96,128,160,192,224,256,288,320,352,384,416,448" }
+        else if layer == 2 { "0,32,48,56,64,80,96,112,128,160,192,224,256,320,384" }
+        else { "0,32,40,48,56,64,80,96,112,128,160,192,224,256,320" }
+    } else {
+        if layer == 1 { "0,32,48,56,64,80,96,112,128,144,160,176,192,224,256" }
+        else { "0,8,16,24,32,40,48,56,64,80,96,112,128,144,160" }
+    }
+    let parts = t.split(",")
+    if idx < parts.len() { std.num.parse_u64(parts[idx]) ?? 0 } else { 0 }
+}
+
+/// Parses the 4-byte MPEG audio header at `at`; size is 0 when it is not a valid header.
+pub fn mpa_header(d: [u8], at: u64) -> MpaHeader {
+    let h = be32(d, at)
+    let none = MpaHeader {}
+    if (h >> 21) & 0x7FF != 0x7FF { return none }
+    let ver = (h >> 19) & 3
+    let lay = (h >> 17) & 3
+    let bri = (h >> 12) & 15
+    let sri = (h >> 10) & 3
+    let padding = (h >> 9) & 1
+    let mode = (h >> 6) & 3
+    if ver == 1 || lay == 0 || bri == 0 || bri == 15 || sri == 3 { return none }
+    let layer = 4 - lay
+    let base = match sri { 0 => 44100u64, 1 => 48000u64, _ => 32000u64 }
+    let rate = if ver == 3 { base } else if ver == 2 { base / 2 } else { base / 4 }
+    let v1 = ver == 3
+    let kbps = mpa_bitrate(v1, layer, bri)
+    let br = kbps * 1000
+    let samples: u64 = if layer == 1 { 384 } else if layer == 3 && !v1 { 576 } else { 1152 }
+    let size = if layer == 1 { (12 * br / rate + padding) * 4 } else { samples / 8 * br / rate + padding }
+    MpaHeader { size, samples, rate, channels: if mode == 3 { 1 } else { 2 }, bitrate: br, layer, version: ver }
+}
+
+test "mpa header" {
+    let h = mpa_header(b"\xFF\xFB\xB0\x00", 0)
+    assert h.layer == 3
+    assert h.rate == 44100
+    assert h.bitrate == 192000
+    assert h.size == 626
+}
+
+test "ac3 layout" {
+    assert ac3_layout(7, true).1 == "5.1(side)"
+    assert ac3_layout(1, false).0 == 1
+}

@@ -1,0 +1,399 @@
+/// The probe result: one Format, its Streams and (optional) Packets.
+namespace blood_probe
+
+/// A rational number such as a time base or frame rate.
+@derive(Copy, Eq)
+pub struct Rat {
+    num: i64
+    den: i64
+}
+
+pub fn rat(num: i64, den: i64) -> Rat { Rat { num, den } }
+
+pub fn gcd(a: i64, b: i64) -> i64 {
+    loop (x: i64 = a.abs(), y: i64 = b.abs()) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// Reduces a fraction (as `av_reduce` does for small values).
+pub fn reduce(num: i64, den: i64) -> Rat {
+    let g = gcd(num, den)
+    if g == 0 { Rat { num, den } } else { Rat { num: num / g, den: den / g } }
+}
+
+/// One key/value tag, kept in file order.
+pub struct Tag {
+    key: str
+    value: str
+}
+
+/// Adds or replaces a tag.
+/// av_dict_set: keys match without case; a replaced entry leaves its slot to the last one and goes to the end.
+pub fn dict_set(mut tags: Vec<Tag>, key: str, value: str) {
+    for i in 0..tags.len() {
+        if std.text.eq_ignore_ascii_case(tags[i].key, key) {
+            let last = tags.pop() ?? Tag { key: "", value: "" }
+            if i < tags.len() { tags[i] = last }
+            break
+        }
+    }
+    tags.push(Tag { key: key.clone(), value: value.clone() })
+}
+
+pub fn set_tag(mut tags: Vec<Tag>, key: str, value: str) {
+    for i in 0..tags.len() {
+        if tags[i].key == key {
+            tags[i].value = value.clone()
+            return
+        }
+    }
+    tags.push(Tag { key: key.clone(), value: value.clone() })
+}
+
+pub fn get_tag(tags: Vec<Tag>, key: str) -> str {
+    for t in tags {
+        if t.key == key { return t.value.clone() }
+    }
+    ""
+}
+
+/// One demuxed packet (compressed frame) and where it is in the file.
+@derive(Copy)
+pub struct Packet {
+    stream: u64
+    pts: i64
+    has_pts: bool = true
+    dts: i64
+    has_dts: bool = true
+    duration: i64 = 0
+    size: u64
+    pos: u64
+    has_pos: bool = true
+    key: bool
+    has_skip: bool = false
+    skip: u64 = 0
+    discard: u64 = 0
+    sid: u64 = 0
+    meta: bool = false
+}
+
+/// One elementary stream and what its headers say.
+pub struct Stream {
+    index: u64 = 0
+    codec_type: str = "data"
+    codec_name: str = ""
+    codec_long: str = ""
+    profile: str = ""
+    codec_tag: u64 = 0
+    mime: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    coded_width: u64 = 0
+    coded_height: u64 = 0
+    closed_captions: bool = false
+    has_b_frames: i64 = 0
+    sar: Rat = Rat { num: 0, den: 1 }
+    pix_fmt: str = ""
+    level: i64 = -99
+    has_level: bool = false
+    color_range: str = ""
+    color_space: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    chroma_location: str = ""
+    field_order: str = ""
+    is_avc: str = ""
+    nal_length_size: str = ""
+    sample_fmt: str = ""
+    sample_rate: u64 = 0
+    channels: u64 = 0
+    channel_layout: str = ""
+    bits_per_sample: u64 = 0
+    initial_padding: u64 = 0
+    id: str = ""
+    has_ts: bool = false
+    ts_id: u64 = 0
+    ts_packetsize: u64 = 188
+    r_frame_rate: Rat = Rat { num: 0, den: 0 }
+    avg_frame_rate: Rat = Rat { num: 0, den: 0 }
+    time_base: Rat = Rat { num: 1, den: 1000 }
+    start_pts: i64 = 0
+    has_start: bool = false
+    duration_ts: i64 = 0
+    has_duration: bool = false
+    bit_rate: u64 = 0
+    bits_per_raw_sample: u64 = 0
+    nb_frames: u64 = 0
+    has_nb_frames: bool = false
+    extradata_size: u64 = 0
+    disp_default: bool = false
+    disp_forced: bool = false
+    disp_hearing_impaired: bool = false
+    disp_visual_impaired: bool = false
+    disp_original: bool = false
+    disp_comment: bool = false
+    disp_attached_pic: bool = false
+    tags: Vec<Tag> = []
+    has_matrix: bool = false
+    matrix: Vec<i64> = []
+    rotation: i64 = 0
+}
+
+/// The container and its global properties.
+pub struct Format {
+    filename: str = ""
+    format_name: str = ""
+    format_long: str = ""
+    start_us: i64 = 0
+    has_start: bool = false
+    duration_us: i64 = 0
+    has_duration: bool = false
+    size: u64 = 0
+    bit_rate: u64 = 0
+    probe_score: u64 = 100
+    tags: Vec<Tag> = []
+}
+
+/// A program (MPEG-TS service).
+pub struct Program {
+    id: u64 = 0
+    pmt_pid: u64 = 0
+    pcr_pid: u64 = 0
+    tags: Vec<Tag> = []
+    streams: Vec<u64> = []
+}
+
+pub struct Media {
+    programs: Vec<Program> = []
+    format: Format = Format {}
+    streams: Vec<Stream> = []
+    packets: Vec<Packet> = []
+}
+
+/// Microseconds in `ts` units of `tb`, rounded to nearest (as av_rescale_q).
+pub fn ts_to_us(ts: i64, tb: Rat) -> i64 {
+    rescale(ts, tb.num * 1000000, tb.den)
+}
+
+/// `a * b / c` rounded to nearest, without overflow for media-sized values.
+pub fn rescale(a: i64, b: i64, c: i64) -> i64 {
+    if c == 0 { return 0 }
+    let neg = (a < 0) != (b < 0)
+    let ua = a.abs().to_u64()
+    let ub = b.abs().to_u64()
+    let uc = c.abs().to_u64()
+    // Split a into high and low parts so that the products stay below 2^64.
+    let q = ua / uc
+    let r = ua % uc
+    let whole = q * ub
+    let part = mul_div_round(r, ub, uc)
+    let v = (whole + part).to_i64()
+    if neg != (c < 0) { -v } else { v }
+}
+
+/// `x * y / z` rounded, for x < z, using 128-bit style long multiplication.
+pub fn mul_div_round(x: u64, y: u64, z: u64) -> u64 {
+    if x == 0 || y == 0 { return 0 }
+    if x < (1u64 << 32) && y < (1u64 << 32) {
+        return (x * y + z / 2) / z
+    }
+    // Slow path: binary long division of x*y by z.
+    let hi_lo = mul_wide(x, y)
+    div_wide_round(hi_lo.0, hi_lo.1, z)
+}
+
+@overflow(wrap)
+pub fn mul_wide(x: u64, y: u64) -> (u64, u64) {
+    let x0 = x & 0xFFFFFFFF
+    let x1 = x >> 32
+    let y0 = y & 0xFFFFFFFF
+    let y1 = y >> 32
+    let p00 = x0 * y0
+    let p01 = x0 * y1
+    let p10 = x1 * y0
+    let p11 = x1 * y1
+    let mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    let lo = (p00 & 0xFFFFFFFF) | (mid << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    (hi, lo)
+}
+
+@overflow(wrap)
+pub fn div_wide_round(hi: u64, lo: u64, z: u64) -> u64 {
+    // Add z/2 for rounding.
+    let half = z / 2
+    let lo2 = lo + half
+    let hi2 = if lo2 < lo { hi + 1 } else { hi }
+    let q: u64 = 0
+    let r: u64 = 0
+    for i in 0..128u64 {
+        let bit = if i < 64 { (hi2 >> (63 - i)) & 1 } else { (lo2 >> (127 - i)) & 1 }
+        let top = r >> 63
+        r = (r << 1) | bit
+        q = q << 1
+        if top == 1 || r >= z {
+            r = r - z
+            q = q | 1
+        }
+    }
+    q
+}
+
+/// Formats microseconds as seconds with six decimals ("4.000000").
+pub fn fmt_us(us: i64) -> str {
+    let s = ""
+    let a = us.abs().to_u64()
+    if us < 0 { s.push("-") }
+    s.push_u64(a / 1000000)
+    s.push(".")
+    std.text.push_u64_pad_start(mut s, a % 1000000, 6, std.text.Char(48))
+    s
+}
+
+/// Formats a time stamp in `tb` units as seconds ("0.040000").
+pub fn fmt_ts(ts: i64, tb: Rat) -> str { fmt_us(ts_to_us(ts, tb)) }
+
+pub fn fmt_rat(r: Rat, sep: str) -> str { "${r.num}$sep${r.den}" }
+
+/// Lower-case hex with "0x" and at least `width` digits.
+pub fn hex(x: u64, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    let n = loop (i: u64 = 0, v: u64 = x) {
+        if v == 0 && i >= width { break i }
+        if i >= 16 { break i }
+        continue(i + 1, v >> 4)
+    }
+    let count = if n == 0 { 1 } else { n }
+    let out = "0x"
+    for k in 0..count {
+        let sh = (count - 1 - k) * 4
+        let nib = (x >> sh) & 15
+        out.push(digits[nib..nib + 1])
+    }
+    out
+}
+
+/// Two lower-case hex digits.
+pub fn hex2(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (x >> 4) & 15
+    let lo = x & 15
+    let s = ""
+    s.push(digits[hi..hi + 1])
+    s.push(digits[lo..lo + 1])
+    s
+}
+
+/// A fourcc number (little-endian, as ffprobe's codec_tag) as text: "avc1" or "[0][0][0][0]".
+pub fn tag_string(tag: u64) -> str {
+    let s = ""
+    for i in 0..4 {
+        let c = (tag >> (8 * i)) & 0xFF
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ' ' || c == '-' {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c.to_u8())
+            s.push(b.to_str() ?? "")
+        } else {
+            s.push("[$c]")
+        }
+    }
+    s
+}
+
+/// A fourcc read big-endian from text, stored little-endian as ffprobe prints it.
+pub fn fourcc_num(d: [u8], at: u64) -> u64 { le32(d, at) }
+
+/// "YYYY-MM-DDTHH:MM:SS.000000Z" for seconds since 1970.
+pub fn iso_time(secs: i64) -> str {
+    let days = floor_div(secs, 86400)
+    let rem = secs - days * 86400
+    // civil_from_days (Howard Hinnant).
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y0 + 1 } else { y0 }
+    let s = ""
+    s.push(pad(y, 4))
+    s.push("-")
+    s.push(pad(m, 2))
+    s.push("-")
+    s.push(pad(d, 2))
+    s.push("T")
+    s.push(pad(rem / 3600, 2))
+    s.push(":")
+    s.push(pad((rem / 60) % 60, 2))
+    s.push(":")
+    s.push(pad(rem % 60, 2))
+    s.push(".000000Z")
+    s
+}
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+pub fn pad(v: i64, width: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, v.abs().to_u64(), width, std.text.Char(48))
+    s
+}
+
+/// "HH:MM:SS.ss" for the human summary.
+pub fn hms(us: i64) -> str {
+    let cs = (us + 5000) / 10000
+    let s = ""
+    s.push(pad(cs / 360000, 2))
+    s.push(":")
+    s.push(pad((cs / 6000) % 60, 2))
+    s.push(":")
+    s.push(pad((cs / 100) % 60, 2))
+    s.push(".")
+    s.push(pad(cs % 100, 2))
+    s
+}
+
+test "time formatting" {
+    assert fmt_us(4000000) == "4.000000"
+    assert fmt_us(-80000) == "-0.080000"
+    assert fmt_ts(-1024, rat(1, 12800)) == "-0.080000"
+    assert fmt_ts(60060, rat(1, 30000)) == "2.002000"
+    assert rescale(3, 1000000, 7) == 428571
+    assert iso_time(0) == "1970-01-01T00:00:00.000000Z"
+    assert iso_time(1700000000) == "2023-11-14T22:13:20.000000Z"
+    assert hms(4000000) == "00:00:04.00"
+}
+
+test "hex and tags" {
+    assert hex(1, 1) == "0x1"
+    assert hex(0x31637661, 4) == "0x31637661"
+    assert hex(0, 4) == "0x0000"
+    assert tag_string(0x31637661) == "avc1"
+    assert tag_string(0) == "[0][0][0][0]"
+    assert reduce(1280000, 51200).num == 25
+}
+
+test "wide rescale" {
+    assert mul_div_round(5000000000, 6000000000, 7000000000) == 4285714286
+}
+
+test "dict_set moves a replaced key to the end" {
+    let t: Vec<Tag> = []
+    dict_set(mut t, "encoder", "a")
+    dict_set(mut t, "MAJOR_BRAND", "b")
+    dict_set(mut t, "MINOR_VERSION", "c")
+    dict_set(mut t, "COMPATIBLE_BRANDS", "d")
+    dict_set(mut t, "ENCODER", "e")
+    assert t[0].key == "COMPATIBLE_BRANDS"
+    assert t[3].key == "ENCODER" && t[3].value == "e"
+    assert t.len() == 4
+}

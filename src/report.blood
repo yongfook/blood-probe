@@ -1,0 +1,533 @@
+/// Writes a probed Media as ffprobe sections, and the human summary.
+namespace blood_probe
+
+pub struct Opts {
+    file: str = ""
+    show_format: bool = false
+    show_streams: bool = false
+    show_packets: bool = false
+    show_programs: bool = false
+    show_error: bool = false
+    count_packets: bool = false
+    count_frames: bool = false
+    nokey_frames: bool = false
+    select: str = ""
+    mode: u64 = MODE_DEFAULT
+    filter: Filter = Filter {}
+    nokey: bool = false
+    wrappers: bool = true
+    print_section: bool = true
+    loglevel: i64 = 32
+    banner: bool = true
+}
+
+/// True when `st` (the `nth` stream of its type) matches a -select_streams specifier.
+pub fn selected(spec: str, st: Stream, nth: u64) -> bool {
+    if spec.is_empty() { return true }
+    let ty = if spec.starts_with("v") { "video" } else if spec.starts_with("a") { "audio" } else if spec.starts_with("s") { "subtitle" } else if spec.starts_with("d") { "data" } else if spec.starts_with("V") { "video" } else { "" }
+    if ty.is_empty() {
+        let n = std.num.parse_u64(spec) ?? std.u64.MAX
+        return n == st.index
+    }
+    if st.codec_type != ty { return false }
+    let colon = spec.find(":") ?? spec.len()
+    if colon >= spec.len() { return true }
+    let rest = spec[colon + 1..].clone()
+    let n = std.num.parse_u64(rest) ?? std.u64.MAX
+    n == nth
+}
+
+/// The position of each stream among the streams of its type.
+pub fn type_positions(md: Media) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..md.streams.len() {
+        let n: u64 = 0
+        for j in 0..i {
+            if md.streams[j].codec_type == md.streams[i].codec_type { n += 1 }
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// Frames a decoder would give: a packet whose skip covers all its samples gives none,
+/// and -skip_frame nokey keeps only key frames.
+priv fn frame_count(md: Media, si: u64, nokey: bool) -> u64 {
+    let st = md.streams[si]
+    let n: u64 = 0
+    let seen = false
+    for p in md.packets {
+        if p.stream != si { continue }
+        // The Vorbis decoder gives nothing for the first packet: it needs the previous block.
+        let first = !seen
+        seen = true
+        if first && st.codec_name == "vorbis" { continue }
+        if nokey && !p.key && st.codec_name != "vp9" && st.codec_name != "vp8" { continue }
+        if p.has_skip && p.skip > 0 && st.sample_rate > 0 && st.time_base.den > 0 {
+            let samples = rescale(p.duration, st.sample_rate.to_i64() * st.time_base.num, st.time_base.den)
+            if p.skip.to_i64() >= samples { continue }
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn packet_count(md: Media, si: u64) -> u64 {
+    let n: u64 = 0
+    for p in md.packets {
+        if p.stream == si { n += 1 }
+    }
+    n
+}
+
+pub fn write_packet(mut o: Out, md: Media, p: Packet, idx: u64) {
+    let st = md.streams[p.stream]
+    let tb = st.time_base
+    item_open(mut o, "packet", true, idx)
+    kv(mut o, "codec_type", st.codec_type)
+    kn(mut o, "stream_index", p.stream.to_i64())
+    if p.has_pts {
+        kn(mut o, "pts", p.pts)
+        kv(mut o, "pts_time", fmt_ts(p.pts, tb))
+    } else {
+        kna(mut o, "pts")
+        kna(mut o, "pts_time")
+    }
+    if p.has_dts {
+        kn(mut o, "dts", p.dts)
+        kv(mut o, "dts_time", fmt_ts(p.dts, tb))
+    } else {
+        kna(mut o, "dts")
+        kna(mut o, "dts_time")
+    }
+    if p.duration > 0 {
+        kn(mut o, "duration", p.duration)
+        kv(mut o, "duration_time", fmt_ts(p.duration, tb))
+    } else {
+        kn(mut o, "duration", 0)
+        kv(mut o, "duration_time", fmt_ts(0, tb))
+    }
+    kns(mut o, "size", p.size)
+    if p.has_pos { kns(mut o, "pos", p.pos) } else { kna(mut o, "pos") }
+    let discard = md.format.format_name.starts_with("mov") && st.codec_type == "audio" && p.has_pts && p.pts < 0 && p.pts + p.duration <= 0
+    let flags = "${if p.key { "K" } else { "_" }}${if discard { "D" } else { "_" }}_"
+    kv(mut o, "flags", flags)
+    if p.meta {
+        let tags = md.streams[p.stream].tags
+        if tags.len() > 0 && shows_sub(o.filter, "packet_tags", "packet") {
+            sub_open(mut o, "tags", "TAG:", "tag:")
+            for t in tags { kv(mut o, t.key, t.value) }
+            sub_close(mut o)
+        }
+        if shows(o.filter, "packet") {
+            side_open(mut o, "strings_metadata", 0)
+            kv(mut o, "side_data_type", "Strings Metadata")
+            side_close(mut o)
+        }
+    }
+    if p.has_skip && shows(o.filter, "packet") {
+        side_open(mut o, "skip_samples", 0)
+        kv(mut o, "side_data_type", "Skip Samples")
+        kn(mut o, "skip_samples", p.skip.to_i64())
+        kn(mut o, "discard_padding", p.discard.to_i64())
+        kn(mut o, "skip_reason", 0)
+        kn(mut o, "discard_reason", 0)
+        side_close(mut o)
+    }
+    if p.sid > 0 && shows(o.filter, "packet") {
+        side_open(mut o, "mpegts_stream_id", 0)
+        kv(mut o, "side_data_type", "MPEGTS Stream ID")
+        kn(mut o, "id", p.sid.to_i64())
+        side_close(mut o)
+    }
+    item_close(mut o, "packet")
+}
+
+priv fn disp(mut o: Out, key: str, v: bool) { kn(mut o, key, if v { 1 } else { 0 }) }
+
+pub fn write_stream(mut o: Out, md: Media, st: Stream, opts: Opts) {
+    item_open(mut o, "stream", true, st.index)
+    kn(mut o, "index", st.index.to_i64())
+    if st.codec_name.is_empty() {
+        kna(mut o, "codec_name")
+        kna(mut o, "codec_long_name")
+    } else {
+        kv(mut o, "codec_name", st.codec_name)
+        kv(mut o, "codec_long_name", if st.codec_long.is_empty() { st.codec_name } else { st.codec_long })
+    }
+    if !st.profile.is_empty() { kv(mut o, "profile", st.profile) } else if o.mode != MODE_JSON { kv(mut o, "profile", "unknown") }
+    kv(mut o, "codec_type", st.codec_type)
+    kv(mut o, "codec_tag_string", tag_string(st.codec_tag))
+    kv(mut o, "codec_tag", hex(st.codec_tag, 4))
+    if !st.mime.is_empty() { kv(mut o, "mime_codec_string", st.mime) }
+    if st.codec_type == "video" {
+        kn(mut o, "width", st.width.to_i64())
+        kn(mut o, "height", st.height.to_i64())
+        kn(mut o, "coded_width", st.coded_width.to_i64())
+        kn(mut o, "coded_height", st.coded_height.to_i64())
+        kn(mut o, "has_b_frames", st.has_b_frames)
+        if st.sar.num > 0 && st.sar.den > 0 {
+            kv(mut o, "sample_aspect_ratio", fmt_rat(st.sar, ":"))
+            let dar = reduce(st.width.to_i64() * st.sar.num, st.height.to_i64() * st.sar.den)
+            kv(mut o, "display_aspect_ratio", fmt_rat(dar, ":"))
+        } else {
+            kna(mut o, "sample_aspect_ratio")
+            kna(mut o, "display_aspect_ratio")
+        }
+        kv_opt(mut o, "pix_fmt", st.pix_fmt)
+        kn(mut o, "level", if st.has_level { st.level } else { -99 })
+        kv_opt(mut o, "color_range", if st.color_range.is_empty() { "unknown" } else { st.color_range })
+        kv_opt(mut o, "color_space", if st.color_space.is_empty() { "unknown" } else { st.color_space })
+        kv_opt(mut o, "color_transfer", if st.color_transfer.is_empty() { "unknown" } else { st.color_transfer })
+        kv_opt(mut o, "color_primaries", if st.color_primaries.is_empty() { "unknown" } else { st.color_primaries })
+        kv_opt(mut o, "chroma_location", if st.chroma_location.is_empty() { "unspecified" } else { st.chroma_location })
+        kv_opt(mut o, "field_order", if st.field_order.is_empty() { "unknown" } else { st.field_order })
+        if !st.is_avc.is_empty() {
+            kv(mut o, "is_avc", st.is_avc)
+            kv(mut o, "nal_length_size", st.nal_length_size)
+        }
+        if st.codec_name == "hevc" {
+            kv(mut o, "view_ids_available", "")
+            kv(mut o, "view_pos_available", "")
+        }
+    } else if st.codec_type == "audio" {
+        kv_opt(mut o, "sample_fmt", st.sample_fmt)
+        kns(mut o, "sample_rate", st.sample_rate)
+        kn(mut o, "channels", st.channels.to_i64())
+        kv_opt(mut o, "channel_layout", st.channel_layout)
+        kn(mut o, "bits_per_sample", st.bits_per_sample.to_i64())
+        kn(mut o, "initial_padding", st.initial_padding.to_i64())
+        if st.codec_name == "ac3" || st.codec_name == "eac3" {
+            kv(mut o, "dmix_mode", "0")
+            kv(mut o, "ltrt_cmixlev", "0.000000")
+            kv(mut o, "ltrt_surmixlev", "0.000000")
+            kv(mut o, "loro_cmixlev", "0.000000")
+            kv(mut o, "loro_surmixlev", "0.000000")
+        }
+    } else if st.codec_type == "subtitle" {
+        if st.width > 0 {
+            kn(mut o, "width", st.width.to_i64())
+            kn(mut o, "height", st.height.to_i64())
+        }
+    }
+    if st.has_ts {
+        kv(mut o, "ts_id", "${st.ts_id}")
+        kv(mut o, "ts_packetsize", "${st.ts_packetsize}")
+    }
+    if !st.id.is_empty() { kv(mut o, "id", st.id) } else { kna(mut o, "id") }
+    kv(mut o, "r_frame_rate", fmt_rat(st.r_frame_rate, "/"))
+    kv(mut o, "avg_frame_rate", fmt_rat(st.avg_frame_rate, "/"))
+    kv(mut o, "time_base", fmt_rat(st.time_base, "/"))
+    if st.has_start {
+        kn(mut o, "start_pts", st.start_pts)
+        kv(mut o, "start_time", fmt_ts(st.start_pts, st.time_base))
+    } else {
+        kna(mut o, "start_pts")
+        kna(mut o, "start_time")
+    }
+    if st.has_duration {
+        kn(mut o, "duration_ts", st.duration_ts)
+        kv(mut o, "duration", fmt_ts(st.duration_ts, st.time_base))
+    } else {
+        kna(mut o, "duration_ts")
+        kna(mut o, "duration")
+    }
+    if st.bit_rate > 0 { kns(mut o, "bit_rate", st.bit_rate) } else { kna(mut o, "bit_rate") }
+    kna(mut o, "max_bit_rate")
+    if st.bits_per_raw_sample > 0 { kns(mut o, "bits_per_raw_sample", st.bits_per_raw_sample) } else { kna(mut o, "bits_per_raw_sample") }
+    if st.has_nb_frames { kns(mut o, "nb_frames", st.nb_frames) } else { kna(mut o, "nb_frames") }
+    if opts.count_frames { kns(mut o, "nb_read_frames", frame_count(md, st.index, opts.nokey_frames)) } else { kna(mut o, "nb_read_frames") }
+    if opts.count_packets { kns(mut o, "nb_read_packets", packet_count(md, st.index)) } else { kna(mut o, "nb_read_packets") }
+    if st.extradata_size > 0 { kn(mut o, "extradata_size", st.extradata_size.to_i64()) }
+    if shows_sub(o.filter, "stream_disposition", "stream") {
+        sub_open(mut o, "disposition", "DISPOSITION:", "disposition:")
+        disp(mut o, "default", st.disp_default)
+        disp(mut o, "dub", false)
+        disp(mut o, "original", st.disp_original)
+        disp(mut o, "comment", st.disp_comment)
+        disp(mut o, "lyrics", false)
+        disp(mut o, "karaoke", false)
+        disp(mut o, "forced", st.disp_forced)
+        disp(mut o, "hearing_impaired", st.disp_hearing_impaired)
+        disp(mut o, "visual_impaired", st.disp_visual_impaired)
+        disp(mut o, "clean_effects", false)
+        disp(mut o, "attached_pic", st.disp_attached_pic)
+        disp(mut o, "timed_thumbnails", false)
+        disp(mut o, "non_diegetic", false)
+        disp(mut o, "captions", false)
+        disp(mut o, "descriptions", false)
+        disp(mut o, "metadata", false)
+        disp(mut o, "dependent", false)
+        disp(mut o, "still_image", false)
+        disp(mut o, "multilayer", false)
+        sub_close(mut o)
+    }
+    if st.tags.len() > 0 && shows_sub(o.filter, "stream_tags", "stream") {
+        sub_open(mut o, "tags", "TAG:", "tag:")
+        for t in st.tags { kv(mut o, t.key, t.value) }
+        sub_close(mut o)
+    }
+    if st.has_matrix && shows(o.filter, "stream") {
+        side_open(mut o, "display_matrix", 0)
+        kv(mut o, "side_data_type", "Display Matrix")
+        let m = "\n"
+        for r in 0..3u64 {
+            m.push("${pad(r.to_i64(), 8)}: ")
+            for c in 0..3u64 {
+                let v = st.matrix[r * 3 + c]
+                let cell = ""
+                std.text.push_pad_start(mut cell, "$v", 12, std.text.Char(32))
+                m.push(cell)
+            }
+            m.push("\n")
+        }
+        kv(mut o, "displaymatrix", m)
+        kn(mut o, "rotation", st.rotation)
+        side_close(mut o)
+    }
+    item_close(mut o, "stream")
+}
+
+pub fn write_format(mut o: Out, md: Media) {
+    let f = md.format
+    item_open(mut o, "format", false, 0)
+    kv(mut o, "filename", f.filename)
+    kn(mut o, "nb_streams", md.streams.len().to_i64())
+    kn(mut o, "nb_programs", md.programs.len().to_i64())
+    kn(mut o, "nb_stream_groups", 0)
+    kv(mut o, "format_name", f.format_name)
+    kv(mut o, "format_long_name", f.format_long)
+    if f.has_start { kv(mut o, "start_time", fmt_us(f.start_us)) } else { kna(mut o, "start_time") }
+    if f.has_duration { kv(mut o, "duration", fmt_us(f.duration_us)) } else { kna(mut o, "duration") }
+    kns(mut o, "size", f.size)
+    if f.bit_rate > 0 { kns(mut o, "bit_rate", f.bit_rate) } else { kna(mut o, "bit_rate") }
+    kn(mut o, "probe_score", f.probe_score.to_i64())
+    if f.tags.len() > 0 && shows_sub(o.filter, "format_tags", "format") {
+        sub_open(mut o, "tags", "TAG:", "tag:")
+        for t in f.tags { kv(mut o, t.key, t.value) }
+        sub_close(mut o)
+    }
+    item_close(mut o, "format")
+}
+
+/// All requested sections in ffprobe's order.
+pub fn write_report(md: Media, opts: Opts) -> str {
+    let o = out_new(opts.mode, opts.filter.clone())
+    o.nokey = opts.nokey
+    o.wrappers = opts.wrappers
+    o.print_section = opts.print_section
+    root_open(mut o)
+    let pos = type_positions(md)
+    if opts.show_packets {
+        list_open(mut o, "packets")
+        let n: u64 = 0
+        for p in md.packets {
+            let st = md.streams[p.stream]
+            if !selected(opts.select, st, pos[p.stream]) { continue }
+            write_packet(mut o, md, p, n)
+            n += 1
+        }
+        list_close(mut o)
+    }
+    let json_filtered = !opts.filter.all && shows(opts.filter, "stream")
+    if opts.show_programs || json_filtered {
+        list_open(mut o, "programs")
+        for k in 0..md.programs.len() {
+            let pg = md.programs[k]
+            item_open(mut o, "program", true, k)
+            kn(mut o, "program_id", pg.id.to_i64())
+            kn(mut o, "program_num", pg.id.to_i64())
+            kn(mut o, "nb_streams", pg.streams.len().to_i64())
+            kn(mut o, "pmt_pid", pg.pmt_pid.to_i64())
+            kn(mut o, "pcr_pid", pg.pcr_pid.to_i64())
+            if pg.tags.len() > 0 && shows_sub(o.filter, "program_tags", "program") {
+                sub_open(mut o, "tags", "TAG:", "tag:")
+                for t in pg.tags { kv(mut o, t.key, t.value) }
+                sub_close(mut o)
+            }
+            list_open(mut o, "streams")
+            for si in pg.streams {
+                if selected(opts.select, md.streams[si], pos[si]) { write_stream(mut o, md, md.streams[si], opts) }
+            }
+            list_close(mut o)
+            item_close(mut o, "program")
+        }
+        list_close(mut o)
+    }
+    if json_filtered {
+        list_open(mut o, "stream_groups")
+        list_close(mut o)
+    }
+    if opts.show_streams {
+        list_open(mut o, "streams")
+        for i in 0..md.streams.len() {
+            if selected(opts.select, md.streams[i], pos[i]) { write_stream(mut o, md, md.streams[i], opts) }
+        }
+        list_close(mut o)
+    }
+    if opts.show_format { write_format(mut o, md) }
+    root_close(mut o)
+    out_text(o)
+}
+
+/// The "Input #0" summary ffprobe prints to stderr (av_dump_format).
+pub fn summary(md: Media) -> str {
+    let f = md.format
+    let s = "Input #0, ${f.format_name}, from '${f.filename}':\n"
+    dump_tags(mut s, f.tags, "  ")
+    let dur = if f.has_duration { hms(f.duration_us) } else { "N/A" }
+    s.push("  Duration: $dur")
+    if f.has_start { s.push(", start: ${fmt_us(f.start_us)}") }
+    let br = if f.bit_rate > 0 { "${f.bit_rate / 1000} kb/s" } else { "N/A" }
+    s.push(", bitrate: $br\n")
+    let shown: Vec<bool> = []
+    for _ in md.streams { shown.push(false) }
+    for pg in md.programs {
+        s.push("  Program ${pg.id} \n")
+        dump_tags(mut s, pg.tags, "    ")
+        for si in pg.streams {
+            stream_line(mut s, md.streams[si])
+            shown[si] = true
+        }
+    }
+    let rest = false
+    for i in 0..md.streams.len() { if !shown[i] { rest = true } }
+    if rest && md.programs.len() > 0 { s.push("  No Program\n") }
+    for i in 0..md.streams.len() {
+        if !shown[i] { stream_line(mut s, md.streams[i]) }
+    }
+    s
+}
+
+priv fn dump_tags(mut s: str, tags: Vec<Tag>, ind: str) {
+    let any = false
+    for t in tags { if t.key != "language" { any = true } }
+    if !any { return }
+    s.push("${ind}Metadata:\n")
+    for t in tags {
+        if t.key == "language" { continue }
+        // Multi-line values continue under the key column.
+        let v = t.value.replace("\r\n", "\n").replace("\r", "\n")
+        let lines = v.split("\n")
+        s.push("$ind  ${pad_key(t.key)}: ${lines[0]}\n")
+        for k in 1..lines.len() { s.push("$ind  ${pad_key("")}: ${lines[k]}\n") }
+    }
+}
+
+/// True when the codec bitstream carries no aspect ratio, so ffmpeg shows the container's apart.
+priv fn container_sar(codec: str) -> bool {
+    match codec {
+        "vp9" | "vp8" | "prores" | "mjpeg" | "png" | "theora" | "dnxhd" => true,
+        _ => false,
+    }
+}
+
+priv fn stream_line(mut s: str, st: Stream) {
+    let lang = get_tag(st.tags, "language")
+    let id = if st.id.is_empty() { "" } else { "[${st.id}]" }
+    let l = if lang.is_empty() { "" } else { "($lang)" }
+    let kind = if st.codec_type.is_empty() { "Data" } else { "${upper_first(st.codec_type)}" }
+    s.push("  Stream #0:${st.index}$id$l: $kind: ${if st.codec_name.is_empty() { "none" } else { st.codec_name }}")
+    if !st.profile.is_empty() { s.push(" (${st.profile})") }
+    if st.codec_tag != 0 { s.push(" (${tag_string(st.codec_tag)} / ${upper_hex(st.codec_tag)})") }
+    if st.codec_type == "video" {
+        let props: Vec<str> = []
+        if !st.color_range.is_empty() { props.push(st.color_range.clone()) }
+        let cs = st.color_space.clone()
+        let cp = st.color_primaries.clone()
+        let ct = st.color_transfer.clone()
+        if !cs.is_empty() || !cp.is_empty() || !ct.is_empty() {
+            if cs == cp && cp == ct {
+                props.push(cs)
+            } else {
+                let a = if cs.is_empty() { "unknown" } else { cs }
+                let b = if cp.is_empty() { "unknown" } else { cp }
+                let c = if ct.is_empty() { "unknown" } else { ct }
+                props.push("$a/$b/$c")
+            }
+        }
+        if !st.field_order.is_empty() { props.push(st.field_order.clone()) }
+        s.push(", ${st.pix_fmt}")
+        if props.len() > 0 { s.push("(${std.text.join(props, ", ")})") }
+        s.push(", ${st.width}x${st.height}")
+        let apart = container_sar(st.codec_name)
+        let sar_text = if st.sar.num > 0 && st.sar.den > 0 {
+            let dar = reduce(st.width.to_i64() * st.sar.num, st.height.to_i64() * st.sar.den)
+            "SAR ${fmt_rat(st.sar, ":")} DAR ${fmt_rat(dar, ":")}"
+        } else { "" }
+        if !apart && !sar_text.is_empty() { s.push(" [$sar_text]") }
+        if st.bit_rate > 0 { s.push(", ${st.bit_rate / 1000} kb/s") }
+        if apart && !sar_text.is_empty() { s.push(", $sar_text") }
+        if st.avg_frame_rate.den > 0 && st.avg_frame_rate.num > 0 { s.push(", ${rate_text(st.avg_frame_rate)} fps") }
+        if st.r_frame_rate.den > 0 && st.r_frame_rate.num > 0 { s.push(", ${rate_text(st.r_frame_rate)} tbr") }
+        s.push(", ${tbn_text(st.time_base)} tbn")
+    } else if st.codec_type == "audio" {
+        let layout = if st.channel_layout.is_empty() || st.channel_layout == "unknown" { "${st.channels} channels" } else { st.channel_layout }
+        s.push(", ${st.sample_rate} Hz, $layout, ${st.sample_fmt}")
+        if st.bits_per_raw_sample > 0 && st.bits_per_raw_sample < 32 && st.sample_fmt == "s32" { s.push(" (${st.bits_per_raw_sample} bit)") }
+        if st.bit_rate > 0 { s.push(", ${st.bit_rate / 1000} kb/s") }
+    }
+    if st.has_start && st.start_pts != 0 { s.push(", start ${fmt_ts(st.start_pts, st.time_base)}") }
+    let disp: Vec<str> = []
+    if st.disp_default { disp.push("default") }
+    if st.disp_forced { disp.push("forced") }
+    if st.disp_hearing_impaired { disp.push("hearing impaired") }
+    if st.disp_visual_impaired { disp.push("visual impaired") }
+    if st.disp_original { disp.push("original") }
+    if st.disp_comment { disp.push("comment") }
+    for d in disp { s.push(" ($d)") }
+    s.push("\n")
+    dump_tags(mut s, st.tags, "    ")
+    if st.has_matrix {
+        s.push("    Side data:\n")
+        s.push("      Display Matrix: rotation of ${st.rotation}.00 degrees\n")
+    }
+}
+
+priv fn upper_hex(x: u64) -> str {
+    let h = hex(x, 4)
+    let b = std.bytes.Bytes.new()
+    b.push_str("0x")
+    for i in 2..h.len() {
+        let c = h.byte(i)
+        b.push_byte(if c >= 'a' && c <= 'f' { c - 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+priv fn upper_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let c = s.byte(0)
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    b.push_str(s[1..].clone())
+    b.to_str() ?? ""
+}
+
+priv fn pad_key(k: str) -> str {
+    let s = ""
+    std.text.push_pad_end(mut s, k, 16, std.text.Char(32))
+    s
+}
+
+/// A rate as ffprobe's summary writes it: "25", "29.97", "23.98".
+priv fn rate_text(r: Rat) -> str {
+    let x100 = (r.num * 100 + r.den / 2) / r.den
+    if x100 % 100 == 0 { "${x100 / 100}" } else if x100 % 10 == 0 { "${x100 / 100}.${(x100 % 100) / 10}" } else { "${x100 / 100}.${pad(x100 % 100, 2)}" }
+}
+
+priv fn tbn_text(tb: Rat) -> str {
+    if tb.num == 0 { return "0" }
+    let v = tb.den / tb.num
+    if v >= 1000 && v % 1000 == 0 { "${v / 1000}k" } else { "$v" }
+}
+
+test "select streams" {
+    let v = Stream { index: 0, codec_type: "video" }
+    let a = Stream { index: 1, codec_type: "audio" }
+    assert selected("v", v, 0)
+    assert !selected("v", a, 0)
+    assert selected("a:0", a, 0)
+    assert !selected("a:1", a, 0)
+    assert selected("1", a, 0)
+}

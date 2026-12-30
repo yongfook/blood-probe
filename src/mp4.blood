@@ -1,0 +1,1028 @@
+/// ISO base media (MP4, MOV, M4A, 3GP) demuxer: box tree, sample tables, fragments and metadata.
+namespace blood_probe
+
+pub struct Trak {
+    id: u64 = 0
+    handler: str = ""
+    hname: str = ""
+    timescale: u64 = 0
+    mdhd_duration: u64 = 0
+    lang: u64 = 0x7FFF
+    ctime: u64 = 0
+    enabled: bool = true
+    matrix: Vec<i64> = []
+    entry_a: u64 = 0
+    entry_b: u64 = 0
+    stts_count: Vec<u64> = []
+    stts_delta: Vec<u64> = []
+    ctts_count: Vec<u64> = []
+    ctts_off: Vec<i64> = []
+    stsc_first: Vec<u64> = []
+    stsc_spc: Vec<u64> = []
+    stsz_fixed: u64 = 0
+    stsz: Vec<u64> = []
+    sample_count: u64 = 0
+    chunks: Vec<u64> = []
+    has_stss: bool = false
+    stss: Vec<u64> = []
+    elst_dur: Vec<u64> = []
+    elst_time: Vec<i64> = []
+    tags: Vec<Tag> = []
+    s_size: Vec<u64> = []
+    s_pos: Vec<u64> = []
+    s_dts: Vec<i64> = []
+    s_dur: Vec<u64> = []
+    s_cto: Vec<i64> = []
+    s_key: Vec<bool> = []
+    trex_dur: u64 = 0
+    trex_size: u64 = 0
+    trex_flags: u64 = 0
+    next_dts: i64 = 0
+}
+
+pub struct Mp4 {
+    traks: Vec<Trak> = []
+    cur: Trak = Trak {}
+    movie_ts: u64 = 1000
+    movie_dur: u64 = 0
+    ctime: u64 = 0
+    tags: Vec<Tag> = []
+    keys: Vec<str> = []
+    in_trak: bool = false
+    is_qt: bool = false
+    moof: u64 = 0
+    traf: u64 = std.u64.MAX
+    tf_base: u64 = 0
+    tf_dur: u64 = 0
+    tf_size: u64 = 0
+    tf_flags: u64 = 0
+    tf_dts: i64 = 0
+    tf_has_dts: bool = false
+}
+
+/// One box header: (type offset, payload start, end).
+priv fn box_at(d: [u8], pos: u64, end: u64) -> (u64, u64, u64) {
+    let size = be32(d, pos)
+    let hdr: u64 = 8
+    if size == 1 {
+        size = be64(d, pos + 8)
+        hdr = 16
+    } else if size == 0 {
+        size = end - pos
+    }
+    if size < hdr || pos + size > end { size = end - pos }
+    if size < hdr { return (pos + 4, end, end) }
+    (pos + 4, pos + hdr, pos + size)
+}
+
+/// The key of an iTunes/QuickTime metadata atom, as ffmpeg names it.
+priv fn ilst_key(d: [u8], at: u64) -> str {
+    if u8at(d, at) == 0xA9 {
+        let k = fourcc3(d, at + 1)
+        match k {
+            "nam" => "title",
+            "ART" => "artist",
+            "alb" => "album",
+            "day" => "date",
+            "too" => "encoder",
+            "enc" => "encoder",
+            "cmt" => "comment",
+            "gen" => "genre",
+            "wrt" => "composer",
+            "cpy" => "copyright",
+            "lyr" => "lyrics",
+            "grp" => "grouping",
+            "des" => "description",
+            "inf" => "comment",
+            "aut" => "artist",
+            "mak" => "make",
+            "mod" => "model",
+            "xyz" => "location",
+            "dir" => "director",
+            "prd" => "producer",
+            "swr" => "encoder",
+            "st3" => "subtitle",
+            "key" => "keywords",
+            "PRD" => "producer",
+            "ard" => "art_director",
+            "mvn" => "movement_name",
+            "wrk" => "work",
+            "isr" => "ISRC",
+            _ => "",
+        }
+    } else {
+        let k = fourcc_str(d, at)
+        match k {
+            "aART" => "album_artist",
+            "cprt" => "copyright",
+            "desc" => "description",
+            "ldes" => "synopsis",
+            "tvsh" => "show",
+            "tven" => "episode_id",
+            "tvnn" => "network",
+            "tves" => "episode_sort",
+            "tvsn" => "season_number",
+            "trkn" => "track",
+            "disk" => "disc",
+            "cpil" => "compilation",
+            "pgap" => "gapless_playback",
+            "hdvd" => "hd_video",
+            "stik" => "media_type",
+            "rtng" => "rating",
+            "gnre" => "genre",
+            "sonm" => "sort_name",
+            "soar" => "sort_artist",
+            "soaa" => "sort_album_artist",
+            "soal" => "sort_album",
+            "soco" => "sort_composer",
+            "sosn" => "sort_show",
+            "purd" => "purchase_date",
+            "keyw" => "keywords",
+            "catg" => "category",
+            "tmpo" => "tmpo",
+            "name" => "title",
+            _ => "",
+        }
+    }
+}
+
+priv fn fourcc3(d: [u8], at: u64) -> str {
+    for i in 0..3 {
+        let c = u8at(d, at + i)
+        if c < 32 || c > 126 { return "" }
+    }
+    std.text.from_utf8_lossy(d[lim(d, at)..lim(d, at + 3)])
+}
+
+/// The ID3v1 genre list (first 80 entries are enough for iTunes "gnre").
+priv fn id3_genre(i: u64) -> str {
+    let g = "Blues,Classic Rock,Country,Dance,Disco,Funk,Grunge,Hip-Hop,Jazz,Metal,New Age,Oldies,Other,Pop,R&B,Rap,Reggae,Rock,Techno,Industrial,Alternative,Ska,Death Metal,Pranks,Soundtrack,Euro-Techno,Ambient,Trip-Hop,Vocal,Jazz+Funk,Fusion,Trance,Classical,Instrumental,Acid,House,Game,Sound Clip,Gospel,Noise,AlternRock,Bass,Soul,Punk,Space,Meditative,Instrumental Pop,Instrumental Rock,Ethnic,Gothic,Darkwave,Techno-Industrial,Electronic,Pop-Folk,Eurodance,Dream,Southern Rock,Comedy,Cult,Gangsta,Top 40,Christian Rap,Pop/Funk,Jungle,Native US,Cabaret,New Wave,Psychadelic,Rave,Showtunes,Trailer,Lo-Fi,Tribal,Acid Punk,Acid Jazz,Polka,Retro,Musical,Rock & Roll,Hard Rock"
+    let parts = g.split(",")
+    if i < parts.len() { parts[i].clone() } else { "" }
+}
+
+/// Reads the value of one ilst item (its `data` child) as text.
+priv fn ilst_value(d: [u8], key4: u64, a: u64, b: u64) -> str {
+    let pos = a
+    while pos + 16 <= b {
+        let bx = box_at(d, pos, b)
+        if tag_at(d, bx.0, "data") {
+            let kind = be32(d, bx.1) & 0xFFFFFF
+            let v = bx.1 + 8
+            let n = bx.2 - v
+            if key4 == 0x74726B6E || key4 == 0x6469736B {
+                // trkn / disk: pad16, number16, total16
+                let num = be16(d, v + 2)
+                let tot = be16(d, v + 4)
+                return if tot > 0 { "$num/$tot" } else { "$num" }
+            }
+            if key4 == 0x676E7265 {
+                let gi = be16(d, v)
+                return if gi > 0 { id3_genre(gi - 1) } else { "" }
+            }
+            if kind == 1 || kind == 4 || kind == 5 { return text_of(d, v, bx.2) }
+            if kind == 2 || kind == 3 { return utf16_text(d, v, bx.2, true) }
+            if kind == 0 || kind == 21 || kind == 22 {
+                let x: i64 = if n == 1 {
+                    if kind == 21 { u8at(d, v).to_u8().to_i8().to_i64() } else { u8at(d, v).to_i64() }
+                } else if n == 2 {
+                    if kind == 21 { be16s(d, v) } else { be16(d, v).to_i64() }
+                } else if n == 4 {
+                    if kind == 21 { be32s(d, v) } else { be32(d, v).to_i64() }
+                } else if n == 8 {
+                    be64s(d, v)
+                } else {
+                    return ""
+                }
+                return "$x"
+            }
+            return ""
+        }
+        pos = bx.2
+    }
+    ""
+}
+
+priv fn add_meta(mut m: Mp4, key: str, value: str) {
+    if key.is_empty() || value.is_empty() { return }
+    if m.in_trak { set_tag(mut m.cur.tags, key, value) } else { set_tag(mut m.tags, key, value) }
+}
+
+priv fn parse_ilst(d: [u8], a: u64, b: u64, mut m: Mp4) {
+    let pos = a
+    while pos + 8 <= b {
+        let bx = box_at(d, pos, b)
+        let key4 = be32(d, bx.0)
+        let key = if m.keys.len() > 0 && key4 >= 1 && key4 <= m.keys.len() {
+            m.keys[key4 - 1].clone()
+        } else {
+            ilst_key(d, bx.0)
+        }
+        if key == "" && fourcc_str(d, bx.0) == "----" {
+            // Freeform: mean, name, data.
+            let name = ""
+            let val = ""
+            let p = bx.1
+            while p + 8 <= bx.2 {
+                let c = box_at(d, p, bx.2)
+                if tag_at(d, c.0, "name") { name = text_of(d, c.1 + 4, c.2) }
+                if tag_at(d, c.0, "data") { val = text_of(d, c.1 + 8, c.2) }
+                p = c.2
+            }
+            add_meta(mut m, name, val)
+        } else {
+            add_meta(mut m, key, ilst_value(d, key4, bx.1, bx.2))
+        }
+        pos = bx.2
+    }
+}
+
+/// QuickTime user data text (16-bit length, 16-bit language, text) or an ilst-style data child.
+priv fn parse_udta_item(d: [u8], t: u64, a: u64, b: u64, mut m: Mp4) {
+    let key = ilst_key(d, t)
+    if key.is_empty() { return }
+    if tag_at(d, a + 4, "data") {
+        add_meta(mut m, key, ilst_value(d, be32(d, t), a, b))
+    } else if u8at(d, t) == 0xA9 {
+        let len = be16(d, a)
+        let s = a + 4
+        add_meta(mut m, key, text_of(d, s, std.num.min(s + len, b)))
+    } else if tag_at(d, t, "name") {
+        add_meta(mut m, "title", text_of(d, a, b))
+    }
+}
+
+priv fn parse_keys(d: [u8], a: u64, b: u64, mut m: Mp4) {
+    m.keys = []
+    let n = be32(d, a + 4)
+    let pos = a + 8
+    for _ in 0..std.num.min(n, 4096) {
+        if pos + 8 > b { break }
+        let size = be32(d, pos)
+        if size < 8 { break }
+        m.keys.push(text_of(d, pos + 8, std.num.min(pos + size, b)))
+        pos += size
+    }
+}
+
+priv fn read_tkhd(d: [u8], a: u64, mut t: Trak) {
+    let v = u8at(d, a)
+    t.enabled = (be24(d, a + 1) & 1) == 1
+    let p = if v == 1 {
+        t.id = be32(d, a + 20)
+        a + 36
+    } else {
+        t.id = be32(d, a + 12)
+        a + 24
+    }
+    // reserved 8, layer 2, group 2, volume 2, reserved 2 -> matrix
+    let mx = p + 16
+    t.matrix = []
+    for i in 0..9 { t.matrix.push(be32s(d, mx + i * 4)) }
+}
+
+priv fn read_mdhd(d: [u8], a: u64, mut t: Trak) {
+    let v = u8at(d, a)
+    if v == 1 {
+        t.ctime = be64(d, a + 4)
+        t.timescale = be32(d, a + 20)
+        t.mdhd_duration = be64(d, a + 24)
+        t.lang = be16(d, a + 32)
+    } else {
+        t.ctime = be32(d, a + 4)
+        t.timescale = be32(d, a + 12)
+        t.mdhd_duration = be32(d, a + 16)
+        t.lang = be16(d, a + 20)
+    }
+}
+
+/// hdlr: the handler type and its name (C string, or Pascal string in QuickTime).
+priv fn read_hdlr(d: [u8], a: u64, b: u64) -> (str, str) {
+    let ty = fourcc_str(d, a + 8)
+    let s = a + 24
+    if s >= b { return (ty, "") }
+    let n = u8at(d, s)
+    let name = if n > 0 && s + 1 + n == b { text_of(d, s + 1, b) } else { text_of(d, s, b) }
+    (ty, name)
+}
+
+/// The ISO 639-2 code of an mdhd language field.
+pub fn mp4_lang(v: u64) -> str {
+    if v == 0x7FFF || v == 0 { return "" }
+    if v < 0x400 {
+        return match v {
+            1 => "fra", 2 => "ger", 3 => "ita", 4 => "dut", 5 => "swe", 6 => "spa",
+            7 => "dan", 8 => "por", 9 => "nor", 10 => "heb", 11 => "jpn", 12 => "ara",
+            13 => "fin", 14 => "gre", 15 => "ice", 16 => "mlt", 17 => "tur", 18 => "hrv",
+            19 => "chi", 20 => "urd", 21 => "hin", 22 => "tha", 23 => "kor", 24 => "lit",
+            25 => "pol", 26 => "hun", 27 => "est", 28 => "lav", 32 => "rus", 33 => "chi",
+            _ => "",
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte((((v >> 10) & 31) + 0x60).to_u8())
+    b.push_byte((((v >> 5) & 31) + 0x60).to_u8())
+    b.push_byte(((v & 31) + 0x60).to_u8())
+    b.to_str() ?? ""
+}
+
+/// Walks the boxes in `d[a..b]`.
+pub fn mp4_walk(d: [u8], a: u64, b: u64, depth: u64, mut m: Mp4) {
+    if depth > 16 { return }
+    let pos = a
+    while pos + 8 <= b {
+        let bx = box_at(d, pos, b)
+        let t = bx.0
+        let s = bx.1
+        let e = bx.2
+        let ty = fourcc_str(d, t)
+        match ty {
+            "moov" | "mdia" | "minf" | "stbl" | "edts" | "dinf" | "mvex" | "traf" => mp4_walk(d, s, e, depth + 1, mut m),
+            "trak" => {
+                m.cur = Trak {}
+                m.in_trak = true
+                mp4_walk(d, s, e, depth + 1, mut m)
+                m.in_trak = false
+                build_samples(mut m.cur)
+                m.traks.push(std.mem.replace(mut m.cur, Trak {}))
+            }
+            "ftyp" => {
+                let major = fourcc_raw(d, s)
+                m.is_qt = major == "qt  "
+                set_tag(mut m.tags, "major_brand", major)
+                set_tag(mut m.tags, "minor_version", "${be32(d, s + 4)}")
+                let brands = ""
+                let p = s + 8
+                while p + 4 <= e {
+                    brands.push(fourcc_raw(d, p))
+                    p += 4
+                }
+                set_tag(mut m.tags, "compatible_brands", brands)
+            }
+            "mvhd" => {
+                if u8at(d, s) == 1 {
+                    m.ctime = be64(d, s + 4)
+                    m.movie_ts = be32(d, s + 20)
+                    m.movie_dur = be64(d, s + 24)
+                } else {
+                    m.ctime = be32(d, s + 4)
+                    m.movie_ts = be32(d, s + 12)
+                    m.movie_dur = be32(d, s + 16)
+                }
+                if m.ctime > 2082844800 {
+                    set_tag(mut m.tags, "creation_time", iso_time((m.ctime - 2082844800).to_i64()))
+                }
+            }
+            "tkhd" => read_tkhd(d, s, mut m.cur),
+            "mdhd" => read_mdhd(d, s, mut m.cur),
+            "hdlr" => {
+                if m.in_trak && m.cur.handler.is_empty() {
+                    let h = read_hdlr(d, s, e)
+                    m.cur.handler = h.0
+                    m.cur.hname = h.1
+                }
+            }
+            "stsd" => {
+                if be32(d, s + 4) > 0 {
+                    let es = s + 8
+                    let esz = be32(d, es)
+                    m.cur.entry_a = es
+                    m.cur.entry_b = if esz >= 8 && es + esz <= e { es + esz } else { e }
+                }
+            }
+            "stts" => {
+                let n = be32(d, s + 4)
+                for i in 0..std.num.min(n, (e - s) / 8) {
+                    m.cur.stts_count.push(be32(d, s + 8 + i * 8))
+                    m.cur.stts_delta.push(be32(d, s + 12 + i * 8))
+                }
+            }
+            "ctts" => {
+                let n = be32(d, s + 4)
+                for i in 0..std.num.min(n, (e - s) / 8) {
+                    m.cur.ctts_count.push(be32(d, s + 8 + i * 8))
+                    m.cur.ctts_off.push(be32s(d, s + 12 + i * 8))
+                }
+            }
+            "stsc" => {
+                let n = be32(d, s + 4)
+                for i in 0..std.num.min(n, (e - s) / 12) {
+                    m.cur.stsc_first.push(be32(d, s + 8 + i * 12))
+                    m.cur.stsc_spc.push(be32(d, s + 12 + i * 12))
+                }
+            }
+            "stsz" => {
+                m.cur.stsz_fixed = be32(d, s + 4)
+                m.cur.sample_count = be32(d, s + 8)
+                if m.cur.stsz_fixed == 0 {
+                    let n = std.num.min(m.cur.sample_count, (e - s) / 4)
+                    m.cur.sample_count = n
+                    for i in 0..n { m.cur.stsz.push(be32(d, s + 12 + i * 4)) }
+                }
+            }
+            "stz2" => {
+                let fs = u8at(d, s + 7)
+                let n = be32(d, s + 8)
+                m.cur.sample_count = n
+                for i in 0..std.num.min(n, (e - s) * 2) {
+                    let v = if fs == 4 {
+                        let byte = u8at(d, s + 12 + i / 2)
+                        if i % 2 == 0 { byte >> 4 } else { byte & 15 }
+                    } else if fs == 8 {
+                        u8at(d, s + 12 + i)
+                    } else {
+                        be16(d, s + 12 + i * 2)
+                    }
+                    m.cur.stsz.push(v)
+                }
+            }
+            "stco" => {
+                let n = be32(d, s + 4)
+                for i in 0..std.num.min(n, (e - s) / 4) { m.cur.chunks.push(be32(d, s + 8 + i * 4)) }
+            }
+            "co64" => {
+                let n = be32(d, s + 4)
+                for i in 0..std.num.min(n, (e - s) / 8) { m.cur.chunks.push(be64(d, s + 8 + i * 8)) }
+            }
+            "stss" => {
+                m.cur.has_stss = true
+                let n = be32(d, s + 4)
+                for i in 0..std.num.min(n, (e - s) / 4) { m.cur.stss.push(be32(d, s + 8 + i * 4)) }
+            }
+            "elst" => {
+                let v = u8at(d, s)
+                let n = be32(d, s + 4)
+                let w: u64 = if v == 1 { 20 } else { 12 }
+                for i in 0..std.num.min(n, (e - s) / w) {
+                    let p = s + 8 + i * w
+                    if v == 1 {
+                        m.cur.elst_dur.push(be64(d, p))
+                        m.cur.elst_time.push(be64s(d, p + 8))
+                    } else {
+                        m.cur.elst_dur.push(be32(d, p))
+                        m.cur.elst_time.push(be32s(d, p + 4))
+                    }
+                }
+            }
+            "udta" => mp4_walk_udta(d, s, e, mut m),
+            "meta" => {
+                let cs = if tag_at(d, s + 4, "hdlr") { s } else { s + 4 }
+                mp4_walk(d, cs, e, depth + 1, mut m)
+            }
+            "keys" => parse_keys(d, s, e, mut m),
+            "ilst" => parse_ilst(d, s, e, mut m),
+            "trex" => {
+                let id = be32(d, s + 4)
+                for i in 0..m.traks.len() {
+                    if m.traks[i].id == id {
+                        m.traks[i].trex_dur = be32(d, s + 12)
+                        m.traks[i].trex_size = be32(d, s + 16)
+                        m.traks[i].trex_flags = be32(d, s + 20)
+                    }
+                }
+            }
+            "moof" => {
+                m.moof = pos
+                mp4_walk(d, s, e, depth + 1, mut m)
+            }
+            "tfhd" => read_tfhd(d, s, mut m),
+            "tfdt" => {
+                m.tf_has_dts = true
+                m.tf_dts = if u8at(d, s) == 1 { be64s(d, s + 4) } else { be32(d, s + 4).to_i64() }
+            }
+            "trun" => read_trun(d, s, e, mut m),
+            _ => {}
+        }
+        pos = e
+    }
+}
+
+priv fn mp4_walk_udta(d: [u8], a: u64, b: u64, mut m: Mp4) {
+    let pos = a
+    while pos + 8 <= b {
+        let bx = box_at(d, pos, b)
+        if tag_at(d, bx.0, "meta") {
+            let cs = if tag_at(d, bx.1 + 4, "hdlr") { bx.1 } else { bx.1 + 4 }
+            mp4_walk(d, cs, bx.2, 1, mut m)
+        } else {
+            parse_udta_item(d, bx.0, bx.1, bx.2, mut m)
+        }
+        pos = bx.2
+    }
+}
+
+/// Four bytes as text even when they contain spaces.
+priv fn fourcc_raw(d: [u8], at: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..4 {
+        let c = u8at(d, at + i)
+        if c >= 32 && c < 127 { b.push_byte(c.to_u8()) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn read_tfhd(d: [u8], s: u64, mut m: Mp4) {
+    let flags = be24(d, s + 1)
+    let id = be32(d, s + 4)
+    m.traf = std.u64.MAX
+    for i in 0..m.traks.len() {
+        if m.traks[i].id == id { m.traf = i }
+    }
+    if m.traf == std.u64.MAX { return }
+    let p = s + 8
+    m.tf_base = m.moof
+    if flags & 1 != 0 {
+        m.tf_base = be64(d, p)
+        p += 8
+    }
+    if flags & 2 != 0 { p += 4 }
+    let ti = m.traf
+    m.tf_dur = m.traks[ti].trex_dur
+    m.tf_size = m.traks[ti].trex_size
+    m.tf_flags = m.traks[ti].trex_flags
+    if flags & 8 != 0 {
+        m.tf_dur = be32(d, p)
+        p += 4
+    }
+    if flags & 0x10 != 0 {
+        m.tf_size = be32(d, p)
+        p += 4
+    }
+    if flags & 0x20 != 0 { m.tf_flags = be32(d, p) }
+    m.tf_has_dts = false
+}
+
+priv fn read_trun(d: [u8], s: u64, e: u64, mut m: Mp4) {
+    if m.traf == std.u64.MAX { return }
+    let ti = m.traf
+    let flags = be24(d, s + 1)
+    let n = be32(d, s + 4)
+    let p = s + 8
+    let off = m.tf_base
+    if flags & 1 != 0 {
+        let rel = be32s(d, p)
+        off = (m.tf_base.to_i64() + rel).to_u64()
+        p += 4
+    }
+    let first_flags = m.tf_flags
+    let has_first = flags & 4 != 0
+    if has_first {
+        first_flags = be32(d, p)
+        p += 4
+    }
+    if m.tf_has_dts {
+        m.traks[ti].next_dts = m.tf_dts
+        m.tf_has_dts = false
+    }
+    for i in 0..n {
+        if p > e { break }
+        let dur = m.tf_dur
+        let size = m.tf_size
+        let sflags = if i == 0 && has_first { first_flags } else { m.tf_flags }
+        let cto: i64 = 0
+        if flags & 0x100 != 0 {
+            dur = be32(d, p)
+            p += 4
+        }
+        if flags & 0x200 != 0 {
+            size = be32(d, p)
+            p += 4
+        }
+        if flags & 0x400 != 0 {
+            let f = be32(d, p)
+            p += 4
+            if !(i == 0 && has_first) { sflags = f }
+        }
+        if flags & 0x800 != 0 {
+            cto = be32s(d, p)
+            p += 4
+        }
+        let dts = m.traks[ti].next_dts
+        m.traks[ti].s_size.push(size)
+        m.traks[ti].s_pos.push(off)
+        m.traks[ti].s_dts.push(dts)
+        m.traks[ti].s_dur.push(dur)
+        m.traks[ti].s_cto.push(cto)
+        m.traks[ti].s_key.push(sflags & 0x10000 == 0)
+        m.traks[ti].next_dts = dts + dur.to_i64()
+        off += size
+    }
+    m.tf_base = off
+}
+
+/// Expands the sample tables into one entry per sample.
+priv fn build_samples(mut t: Trak) {
+    let n = std.num.min(t.sample_count, 50000000)
+    if t.stsz_fixed == 0 && t.stsz.len() < n { n = t.stsz.len() }
+    // Positions from the chunk map.
+    let si: u64 = 0
+    for e in 0..t.stsc_first.len() {
+        let first = t.stsc_first[e]
+        let next = if e + 1 < t.stsc_first.len() { t.stsc_first[e + 1] } else { t.chunks.len() + 1 }
+        let spc = t.stsc_spc[e]
+        for c in first..next {
+            if c == 0 || c > t.chunks.len() || si >= n { break }
+            let off = t.chunks[c - 1]
+            for _ in 0..spc {
+                if si >= n { break }
+                let size = if t.stsz_fixed != 0 { t.stsz_fixed } else { t.stsz[si] }
+                t.s_pos.push(off)
+                t.s_size.push(size)
+                off += size
+                si += 1
+            }
+        }
+    }
+    n = t.s_pos.len()
+    // Decode times.
+    let dts: i64 = 0
+    let k: u64 = 0
+    for r in 0..t.stts_count.len() {
+        let delta = t.stts_delta[r]
+        for _ in 0..t.stts_count[r] {
+            if k >= n { break }
+            t.s_dts.push(dts)
+            t.s_dur.push(delta)
+            dts += delta.to_i64()
+            k += 1
+        }
+    }
+    while k < n {
+        t.s_dts.push(dts)
+        t.s_dur.push(0)
+        k += 1
+    }
+    // Composition offsets.
+    let c: u64 = 0
+    for r in 0..t.ctts_count.len() {
+        let off = t.ctts_off[r]
+        for _ in 0..t.ctts_count[r] {
+            if c >= n { break }
+            t.s_cto.push(off)
+            c += 1
+        }
+    }
+    while c < n {
+        t.s_cto.push(0)
+        c += 1
+    }
+    // Sync samples.
+    for _ in 0..n { t.s_key.push(!t.has_stss) }
+    if t.has_stss {
+        for s in t.stss {
+            if s >= 1 && s <= n { t.s_key[s - 1] = true }
+        }
+    }
+    t.next_dts = dts
+}
+
+/// The sample entry: codec, dimensions, audio format and codec configuration boxes.
+priv fn sample_entry(d: [u8], t: Trak, mut st: Stream) {
+    let a = t.entry_a
+    let b = t.entry_b
+    if b <= a + 8 { return }
+    let fmt = fourcc_raw(d, a + 4)
+    st.codec_tag = le32(d, a + 4)
+    st.codec_name = match fmt {
+        "avc1" | "avc3" => "h264",
+        "hvc1" | "hev1" | "dvh1" | "dvhe" => "hevc",
+        "av01" => "av1",
+        "vp09" => "vp9",
+        "vp08" => "vp8",
+        "mp4v" => "mpeg4",
+        "jpeg" | "mjpa" | "mjpb" => "mjpeg",
+        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => "prores",
+        "png " => "png",
+        "mp4a" => "aac",
+        "ac-3" => "ac3",
+        "ec-3" => "eac3",
+        "Opus" => "opus",
+        "fLaC" => "flac",
+        "alac" => "alac",
+        ".mp3" => "mp3",
+        "sowt" => "pcm_s16le",
+        "twos" => "pcm_s16be",
+        "in24" => "pcm_s24be",
+        "in32" => "pcm_s32be",
+        "fl32" => "pcm_f32be",
+        "raw " => "pcm_u8",
+        "ulaw" => "pcm_mulaw",
+        "alaw" => "pcm_alaw",
+        "lpcm" => "pcm_s16le",
+        "tx3g" | "text" => "mov_text",
+        "wvtt" => "webvtt",
+        "c608" => "eia_608",
+        "dtsc" | "dtsh" | "dtsl" => "dts",
+        _ => "",
+    }
+    let children: u64 = b
+    if st.codec_type == "video" {
+        st.width = be16(d, a + 32)
+        st.height = be16(d, a + 34)
+        st.coded_width = st.width
+        st.coded_height = st.height
+        let vendor = be32(d, a + 20)
+        if vendor != 0 { set_tag(mut st.tags, "vendor_id", tag_string(le32(d, a + 20))) }
+        let n = u8at(d, a + 50)
+        if n > 0 && n < 32 { set_tag(mut st.tags, "encoder", text_of(d, a + 51, a + 51 + n)) }
+        children = a + 86
+        if st.codec_name == "prores" { prores_entry(fmt, mut st) }
+    } else if st.codec_type == "audio" {
+        let ver = be16(d, a + 16)
+        st.channels = be16(d, a + 24)
+        st.bits_per_sample = be16(d, a + 26)
+        st.sample_rate = be32(d, a + 32) >> 16
+        if ver == 2 {
+            st.sample_rate = std.f64.from_bits(be64(d, a + 40)).to_u64()
+            st.channels = be32(d, a + 48)
+            st.bits_per_sample = be32(d, a + 56)
+        }
+        children = a + 36 + (if ver == 1 { 16u64 } else if ver == 2 { 36u64 } else { 0u64 })
+        if st.codec_name.starts_with("pcm_") || st.codec_name == "alac" {
+            st.channel_layout = layout_name(st.channels)
+        }
+        if fmt == "lpcm" || st.codec_name.starts_with("pcm_") { pcm_entry(mut st) } else { st.bits_per_sample = 0 }
+    } else {
+        children = b
+    }
+    entry_boxes(d, children, b, 0, mut st)
+}
+
+priv fn pcm_entry(mut st: Stream) {
+    let bps = st.bits_per_sample
+    if st.codec_name == "pcm_s16le" && bps == 24 { st.codec_name = "pcm_s24le" }
+    if st.codec_name == "pcm_s16le" && bps == 32 { st.codec_name = "pcm_s32le" }
+    st.sample_fmt = if bps <= 8 { "u8" } else if bps <= 16 { "s16" } else if st.codec_name.starts_with("pcm_f") { "flt" } else { "s32" }
+    if bps > 16 && st.codec_name.starts_with("pcm_s") { st.bits_per_raw_sample = bps }
+    st.bit_rate = st.sample_rate * st.channels * bps
+}
+
+priv fn prores_entry(fmt: str, mut st: Stream) {
+    st.profile = match fmt {
+        "apco" => "Proxy",
+        "apcs" => "LT",
+        "apcn" => "Standard",
+        "apch" => "HQ",
+        "ap4h" => "4444",
+        "ap4x" => "4444XQ",
+        _ => "",
+    }
+    let is444 = fmt == "ap4h" || fmt == "ap4x"
+    st.pix_fmt = if is444 { "yuv444p12le" } else { "yuv422p10le" }
+    st.bits_per_raw_sample = if is444 { 12 } else { 10 }
+    st.color_range = "tv"
+    st.chroma_location = "unspecified"
+    st.field_order = "progressive"
+    if st.sar.num == 0 { st.sar = rat(1, 1) }
+}
+
+/// The boxes inside a sample entry (avcC, hvcC, esds, colr, pasp, ...).
+priv fn entry_boxes(d: [u8], a: u64, b: u64, depth: u64, mut st: Stream) {
+    if depth > 4 { return }
+    let pos = a
+    while pos + 8 <= b {
+        let bx = box_at(d, pos, b)
+        let s = bx.1
+        let e = bx.2
+        let ty = fourcc_raw(d, bx.0)
+        match ty {
+            "avcC" => h264_avcc(d, s, e, mut st),
+            "hvcC" => hevc_hvcc(d, s, e, mut st),
+            "av1C" => av1_av1c(d, s, e, mut st),
+            "vpcC" => vp9_vpcc(d, s, e, mut st),
+            "esds" => {
+                let r = esds(d, s + 4, e, mut st)
+                let c = oti_codec(r.0)
+                if !c.is_empty() { st.codec_name = c.clone() }
+                if c == "mp3" { mp3_defaults(mut st) }
+            }
+            "wave" => entry_boxes(d, s, e, depth + 1, mut st),
+            "dOps" => {
+                st.codec_name = "opus"
+                st.sample_fmt = "fltp"
+                st.mime = "opus"
+                st.initial_padding = be16(d, s + 2)
+                st.extradata_size = 19
+                st.sample_rate = 48000
+                st.channels = u8at(d, s + 1)
+                st.channel_layout = layout_name(st.channels)
+            }
+            "dac3" => ac3_dac3(d, s, mut st),
+            "dec3" => eac3_dec3(d, s, mut st),
+            "dfLa" => {
+                st.codec_name = "flac"
+                flac_streaminfo(d, s + 8, mut st)
+                st.extradata_size = 34
+            }
+            "alac" => {
+                if e - s >= 28 {
+                    st.bits_per_raw_sample = u8at(d, s + 9)
+                    st.channels = u8at(d, s + 13)
+                    st.sample_rate = be32(d, s + 24)
+                    st.extradata_size = e - s + 8
+                    st.sample_fmt = if st.bits_per_raw_sample <= 16 { "s16p" } else { "s32p" }
+                    st.channel_layout = layout_name(st.channels)
+                }
+            }
+            "colr" => {
+                let kind = fourcc_raw(d, s)
+                if kind == "nclx" || kind == "nclc" {
+                    let prim = be16(d, s + 4)
+                    let trc = be16(d, s + 6)
+                    let mat = be16(d, s + 8)
+                    if st.color_primaries.is_empty() && st.color_transfer.is_empty() && st.color_space.is_empty() {
+                        set_colour(mut st, prim, trc, mat)
+                    }
+                    if kind == "nclx" && st.color_range.is_empty() {
+                        st.color_range = if u8at(d, s + 10) & 0x80 != 0 { "pc" } else { "tv" }
+                    }
+                }
+            }
+            "pasp" => {
+                let h = be32(d, s).to_i64()
+                let v = be32(d, s + 4).to_i64()
+                if h > 0 && v > 0 { st.sar = reduce(h, v) }
+            }
+            "btrt" => {
+                if st.bit_rate == 0 { st.bit_rate = be32(d, s + 8) }
+            }
+            "fiel" => {
+                let n = u8at(d, s)
+                let order = u8at(d, s + 1)
+                if n == 1 {
+                    st.field_order = "progressive"
+                } else if n == 2 {
+                    st.field_order = match order { 1 => "tt", 6 => "bb", 9 => "tb", 14 => "bt", _ => "" }
+                }
+            }
+            _ => {}
+        }
+        pos = e
+    }
+}
+
+/// Builds the streams and the format from a parsed box tree.
+pub fn mp4_media(d: [u8], m: Mp4, mut md: Media) {
+    md.format.format_name = "mov,mp4,m4a,3gp,3g2,mj2"
+    md.format.format_long = "QuickTime / MOV"
+    let max_end: i64 = 0
+    let min_start: i64 = std.i64.MAX
+    for i in 0..m.traks.len() {
+        let t = m.traks[i]
+        let st = Stream { index: md.streams.len() }
+        st.codec_type = match t.handler {
+            "vide" => "video",
+            "soun" => "audio",
+            "subt" | "text" | "sbtl" | "clcp" => "subtitle",
+            _ => "data",
+        }
+        st.id = hex(t.id, 1)
+        let ts = if t.timescale == 0 { 1u64 } else { t.timescale }
+        st.time_base = rat(1, ts.to_i64())
+        if t.ctime > 2082844800 { set_tag(mut st.tags, "creation_time", iso_time((t.ctime - 2082844800).to_i64())) }
+        let lang = mp4_lang(t.lang)
+        if !lang.is_empty() { set_tag(mut st.tags, "language", lang) }
+        if !t.hname.is_empty() { set_tag(mut st.tags, "handler_name", t.hname) }
+        sample_entry(d, t, mut st)
+        if st.codec_type == "data" && t.handler == "tmcd" { st.codec_tag = 0x64636D74 }
+        for tg in t.tags { set_tag(mut st.tags, tg.key, tg.value) }
+        st.codec_long = codec_long_name(st.codec_name)
+        st.disp_default = t.enabled
+        // Edit list: leading empty edits delay, the first real edit sets the media start.
+        let delay: i64 = 0
+        let shift: i64 = 0
+        let edit_len: i64 = -1
+        for k in 0..t.elst_time.len() {
+            if t.elst_time[k] == -1 {
+                delay += rescale(t.elst_dur[k].to_i64(), ts.to_i64(), m.movie_ts.to_i64())
+            } else {
+                shift = t.elst_time[k]
+                edit_len = rescale(t.elst_dur[k].to_i64(), ts.to_i64(), m.movie_ts.to_i64())
+                break
+            }
+        }
+        let n = t.s_size.len()
+        let total: u64 = 0
+        let sum_dur: u64 = 0
+        let min_pts: i64 = std.i64.MAX
+        let end_pts: i64 = 0
+        for k in 0..n {
+            total += t.s_size[k]
+            sum_dur += t.s_dur[k]
+            let pts = t.s_dts[k] + t.s_cto[k] - shift + delay
+            if pts < min_pts { min_pts = pts }
+            let pe = pts + t.s_dur[k].to_i64()
+            if pe > end_pts { end_pts = pe }
+        }
+        st.nb_frames = t.sample_count
+        st.has_nb_frames = t.sample_count > 0
+        let dur = if edit_len > 0 && t.elst_time.len() > 0 && edit_len + delay <= end_pts + 1 { edit_len + delay } else if end_pts > 0 { end_pts } else { t.mdhd_duration.to_i64() }
+        if st.codec_type == "audio" && shift > 0 { st.initial_padding = shift.to_u64() }
+        if min_pts == std.i64.MAX { min_pts = 0 }
+        if min_pts < 0 { min_pts = 0 }
+        st.start_pts = min_pts
+        st.has_start = true
+        st.duration_ts = dur - min_pts
+        st.has_duration = dur > 0
+        if total > 0 && sum_dur > 0 { st.bit_rate = (total * 8 * ts / sum_dur) }
+        if st.codec_type == "video" && n > 0 && sum_dur > 0 {
+            st.avg_frame_rate = reduce((ts * n).to_i64(), sum_dur.to_i64())
+            if st.r_frame_rate.den == 0 || st.r_frame_rate.num == 0 {
+                st.r_frame_rate = common_rate(t, ts)
+                if st.r_frame_rate.num == 0 { st.r_frame_rate = st.avg_frame_rate }
+            }
+        }
+        if st.codec_type == "audio" && st.channel_layout.is_empty() { st.channel_layout = layout_name(st.channels) }
+        if t.matrix.len() == 9 && !(t.matrix[0] == 65536 && t.matrix[1] == 0 && t.matrix[3] == 0 && t.matrix[4] == 65536) {
+            st.has_matrix = true
+            st.matrix = t.matrix.clone()
+            st.rotation = matrix_rotation(t.matrix)
+        }
+        let s_us = ts_to_us(st.start_pts, st.time_base)
+        let e_us = ts_to_us(st.start_pts + st.duration_ts, st.time_base)
+        if st.has_duration && e_us > max_end { max_end = e_us }
+        if s_us < min_start { min_start = s_us }
+        // Packets.
+        let si = st.index
+        for k in 0..n {
+            let pts = t.s_dts[k] + t.s_cto[k] - shift + delay
+            let dts = t.s_dts[k] - shift + delay
+            let pd = t.s_dur[k].to_i64()
+            let pk = Packet { stream: si, pts, dts, duration: pd, size: t.s_size[k], pos: t.s_pos[k], key: t.s_key[k] }
+            if st.codec_type == "audio" && edit_len > 0 && pts < dur && pts + pd > dur {
+                pk.duration = dur - pts
+                pk.has_skip = true
+                pk.discard = (pd - pk.duration).to_u64()
+            }
+            if st.codec_name == "aac" && k + 1 == n && pd > 0 && pd < 1024 && !pk.has_skip {
+                pk.has_skip = true
+                pk.discard = (1024 - pd).to_u64()
+            }
+            if st.codec_type == "audio" && shift > 0 && pts < 0 && pts + pd > -shift - 1 {
+                pk.has_skip = true
+                pk.skip = std.num.min((-pts).to_u64(), pd.to_u64())
+            }
+            md.packets.push(pk)
+        }
+        md.streams.push(st)
+    }
+    if max_end == 0 && m.movie_ts > 0 { max_end = rescale(m.movie_dur.to_i64(), 1000000, m.movie_ts.to_i64()) }
+    md.format.has_start = min_start != std.i64.MAX
+    md.format.start_us = if md.format.has_start { min_start } else { 0 }
+    md.format.duration_us = max_end - md.format.start_us
+    md.format.has_duration = max_end > 0
+    for tg in m.tags { set_tag(mut md.format.tags, tg.key, tg.value) }
+    md.packets.sort_by { a, b => a.pos.cmp(b.pos) }
+}
+
+/// The most common sample duration as a frame rate.
+priv fn common_rate(t: Trak, ts: u64) -> Rat {
+    let best: u64 = 0
+    let best_n: u64 = 0
+    for r in 0..t.stts_count.len() {
+        if t.stts_count[r] > best_n && t.stts_delta[r] > 0 {
+            best_n = t.stts_count[r]
+            best = t.stts_delta[r]
+        }
+    }
+    if best == 0 { rat(0, 0) } else { reduce(ts.to_i64(), best.to_i64()) }
+}
+
+/// The rotation of a display matrix in degrees, as av_display_rotation_get gives it.
+pub fn matrix_rotation(mx: Vec<i64>) -> i64 {
+    let a = mx[0].to_f64()
+    let b = mx[1].to_f64()
+    let c = mx[3].to_f64()
+    let dd = mx[4].to_f64()
+    let sx = std.f64.sqrt(a * a + c * c)
+    let sy = std.f64.sqrt(b * b + dd * dd)
+    if sx == 0.0 || sy == 0.0 { return 0 }
+    let r = -std.f64.atan2(b / sy, a / sx) * 180.0 / 3.141592653589793
+    std.f64.round(r).to_i64()
+}
+
+pub fn probe_mp4(d: [u8], mut md: Media) {
+    if !has_moov(d) { return }
+    let m = Mp4 {}
+    mp4_walk(d, 0, d.len(), 0, mut m)
+    mp4_media(d, m, mut md)
+}
+
+/// True when a complete top-level moov box is in the data (ffmpeg fails without one).
+priv fn has_moov(d: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos + 8 <= d.len() {
+        let size0 = be32(d, pos)
+        let hdr: u64 = if size0 == 1 { 16 } else { 8 }
+        let size = if size0 == 1 { be64(d, pos + 8) } else if size0 == 0 { d.len() - pos } else { size0 }
+        if size < hdr { return false }
+        if tag_at(d, pos + 4, "moov") { return pos + size <= d.len() }
+        pos += size
+    }
+    false
+}
+
+/// True when the data starts like an ISO base media file.
+pub fn is_mp4(d: [u8]) -> bool {
+    tag_at(d, 4, "ftyp") || tag_at(d, 4, "moov") || tag_at(d, 4, "mdat") || tag_at(d, 4, "free") || tag_at(d, 4, "wide") || tag_at(d, 4, "skip") || tag_at(d, 4, "pnot")
+}
