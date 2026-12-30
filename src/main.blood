@@ -3,6 +3,42 @@ namespace blood_probe
 
 pub const VERSION: str = "0.1.0"
 
+/// Exit code when the output was written but can be different from ffprobe's output:
+/// a stream was not fully parsed, or an option was ignored. A wrapper can then run ffprobe.
+pub const EXIT_INCOMPLETE: u8 = 3
+
+/// Why the output can be different from ffprobe's output; empty when it is complete.
+pub fn incomplete_reason(md: Media, o: Opts) -> str {
+    if o.ignored.len() > 0 { return "option ${o.ignored[0]} is not supported" }
+    let counts: Vec<(str, u64)> = []
+    for st in md.streams {
+        // The nth stream of its type, for -select_streams.
+        let nth = loop (k: u64 = 0) {
+            if k >= counts.len() {
+                counts.push((st.codec_type.clone(), 1))
+                break 0
+            }
+            if counts[k].0 == st.codec_type {
+                let n = counts[k].1
+                counts[k] = (st.codec_type.clone(), n + 1)
+                break n
+            }
+            continue(k + 1)
+        }
+        if !selected(o.select, st, nth) { continue }
+        let c = if st.codec_name.is_empty() { "unknown" } else { st.codec_name.clone() }
+        let what = "stream ${st.index} (${st.codec_type} $c)"
+        if st.codec_type.is_empty() || st.codec_name.is_empty() { return "$what: codec not identified" }
+        if st.codec_type == "video" && (st.width == 0 || st.height == 0 || st.pix_fmt.is_empty()) {
+            return "$what: video header not parsed"
+        }
+        if st.codec_type == "audio" && (st.sample_rate == 0 || st.channels == 0 || st.sample_fmt.is_empty()) {
+            return "$what: audio header not parsed"
+        }
+    }
+    ""
+}
+
 pub struct Usage {
     msg: str
 }
@@ -75,6 +111,12 @@ priv fn usage_text() -> str {
       -i INPUT_FILE         read this input file
       -version              show the version
 
+    Exit codes:
+      0  complete output
+      1  the input cannot be read (missing file, unknown format, bad option)
+      3  output written, but it can be different from ffprobe's output
+         (a stream was not fully parsed, or an option was ignored): use ffprobe
+
     """
 }
 
@@ -112,7 +154,7 @@ priv fn parse_args(args: Vec<str>) -> Opts fails { Usage } {
             "-skip_frame" => { o.nokey_frames = next == "nokey" }
             "-v" | "-loglevel" => { o.loglevel = log_level(next) }
             "-i" => { o.file = next.clone() }
-            "-f" | "-read_intervals" | "-probesize" | "-analyzeduration" => {}
+            "-f" | "-read_intervals" | "-probesize" | "-analyzeduration" => { o.ignored.push(a.clone()) }
             "-pretty" | "-sexagesimal" | "-show_data" | "-show_private_data" | "-noprivate" | "-bitexact" => {}
             _ => {
                 if a.starts_with("-") && a.len() > 1 { fail Usage { msg: "Unrecognized option '${a[1..].clone()}'." } }
@@ -190,6 +232,11 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std
     }
     if o.loglevel >= 32 { std.sys.Stdio.eprintln(summary(md).trim()) }
     std.sys.Stdio.write_out(write_report(md, o))?
+    let why = incomplete_reason(md, o)
+    if !why.is_empty() {
+        if o.loglevel >= 24 { std.sys.Stdio.eprintln("blood-probe: incomplete output: $why (exit code 3)") }
+        return EXIT_INCOMPLETE
+    }
     0
 }
 
@@ -202,4 +249,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             1
         },
     }
+}
+
+test "incomplete output is detected" {
+    let md = Media {}
+    md.streams.push(Stream { index: 0, codec_type: "video", codec_name: "mpeg2video" })
+    md.streams.push(Stream { index: 1, codec_type: "audio", codec_name: "aac", sample_rate: 48000, channels: 2, sample_fmt: "fltp" })
+    assert incomplete_reason(md, Opts {}) == "stream 0 (video mpeg2video): video header not parsed"
+    assert incomplete_reason(md, Opts { select: "a" }) == ""
+    assert incomplete_reason(Media {}, Opts { ignored: ["-probesize"] }) == "option -probesize is not supported"
 }

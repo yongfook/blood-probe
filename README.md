@@ -70,6 +70,24 @@ Without `-v quiet`, the "Input #0" summary goes to stderr as with ffprobe.
 - The stderr summary does not show the decoder name (such as `libdav1d`), because there is no decoder.
 - For MPEG-TS, the AAC `bit_rate` follows ffprobe's probe limits (5 MB or 5 s of one stream); very unusual files can differ.
 
+## Exit codes and fallback to ffprobe
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Complete output |
+| 1 | The input cannot be read: missing file, unknown container (for example AVI, FLV, MPEG-PS, AIFF, images), stdin or URL input, or a bad option |
+| 3 | The output is written, but it can be different from ffprobe's output: a selected stream was not fully parsed (for example MPEG-2 video in MPEG-TS), or an option was ignored (`-f`, `-read_intervals`, `-probesize`, `-analyzeduration`) |
+
+With `-v warning` or higher, code 3 also writes the reason to stderr. A wrapper that must always
+match ffprobe can run ffprobe when the code is not 0:
+
+```sh
+blood-probe "$@" || exec ffprobe "$@"
+```
+
+Code 0 does not cover all small field gaps. For example, `extradata_size` of `mov_text`
+subtitles in MP4 is not shown.
+
 ## Benchmarks
 
 `bench/make_media.sh` makes 27 files (9 formats, 10 s / 2 min / 20 min, up to 644 MB) in `bench/media`.

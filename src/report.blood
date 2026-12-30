@@ -19,6 +19,8 @@ pub struct Opts {
     print_section: bool = true
     loglevel: i64 = 32
     banner: bool = true
+    // Options that ffprobe uses but blood-probe ignores, such as "-read_intervals".
+    ignored: Vec<str> = []
 }
 
 /// True when `st` (the `nth` stream of its type) matches a -select_streams specifier.
